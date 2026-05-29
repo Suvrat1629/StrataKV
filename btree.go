@@ -3,6 +3,8 @@ package stratakv
 import (
 	"bytes"
 	"encoding/binary"
+
+	"github.com/Azure/azure-sdk-for-go/services/relay/mgmt/2016-07-01/relay"
 )
 
 // Global database limitations and sizing rules
@@ -116,6 +118,61 @@ func nodeLookupLE(node BNode, key []byte) uint16 {
 	}
 
 	return found
+}
+
+func leafInsert(new BNode, old BNode, idx uint16,	key []byte, val []byte) {
+	new.setHeader(BNODE_LEAF, old.nkeys()+1) // setup the header
+	nodeAppendRange(new, old, 0, 0, idx)
+	nodeAppendKV(new, idx, 0, key, val)
+	nodeAppendRange(new, old, idx+1, idx, old.nkeys()-idx)
+}
+
+// copy a KV into the position
+func nodeAppendKV(new BNode, idx uint16, ptr uint64, key []byte, val []byte){
+	// ptrs
+	new.setPtr(idx, ptr)
+
+	// KVs
+	pos := new.kvPos(idx)
+	binary.LittleEndian.PutUint16(new[pos+0:], uint16(len(key)))
+	binary.LittleEndian.PutUint16(new[pos+2:], uint16(len(val)))
+	copy(new[pos+4:], key)
+	copy(new[pos+4+uint16(len(key)):], val)
+
+	// new offset of the next key that has just been added
+	new.setOffset(idx+1, new.getOffset(idx)+4+uint16((len(key)+len(val))))
+}
+
+func nodeAppendRange(new BNode, old BNode, dstNew uint16, srcOld uint16, n uint16) {
+	if n==0 {
+		return
+	}
+
+	for i:=uint16(0);i<n;i++ {
+		new.setPtr(dstNew+i, old.getPtr(srcOld+i))
+	}
+
+	srcBegin := old.kvPos(srcOld)
+	srcEnd := old.kvPos(srcOld+n)
+	chunkLen := srcEnd-srcBegin
+
+	dstBegin := new.kvPos(dstNew)
+
+	copy(new[dstBegin:dstBegin+chunkLen], old[srcBegin:srcEnd])
+
+	for i:= uint16(0);i<n;i++ {
+		oldOffsetOfItem := old.getOffset(srcOld+i)
+		oldOffsetOfFirstItem := old.getOffset(srcOld)
+
+		relativeOffset := oldOffsetOfItem - oldOffsetOfFirstItem
+
+		new.setOffset(dstNew+i, new.getOffset(dstNew)+relativeOffset)
+	}
+
+	oldOffsetOfEndItem := old.getOffset(srcOld+n)
+	oldOffsetOfFirstItem := old.getOffset(srcOld)
+	relativeEndOffSet := oldOffsetOfEndItem-oldOffsetOfFirstItem
+	new.setOffset(dstNew+n, new.getOffset(dstNew)+relativeEndOffSet)
 }
 
 func assert(condition bool) {
