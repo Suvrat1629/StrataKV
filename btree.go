@@ -3,6 +3,7 @@ package stratakv
 import (
 	"bytes"
 	"encoding/binary"
+
 )
 
 // Global database limitations and sizing rules
@@ -183,6 +184,52 @@ func nodeReplaceKidN(tree *BTree, new BNode, old BNode, idx uint16, kids ...BNod
 		//					 ^position	  ^pointer		 ^key			 ^val
 	}
 	nodeAppendRange(new, old, idx+inc, idx+1, old.nkeys()-(idx+1))
+}
+
+// split a oversized node into 2 so that the 2nd node always fits on a page
+func nodeSplit2(left ,right, old BNode) {
+	nkeys := old.nkeys()
+	assert(nkeys>=2)
+
+	splitIdx := uint16(0)
+	for i := uint16(1); i < nkeys; i++ {
+		leftCount := i
+		payload := old.getOffset(leftCount)
+		size := uint16(HEADER) + 8*leftCount + 2*(leftCount+1) + payload
+		if size > BTREE_PAGE_SIZE {
+			break
+		}
+		splitIdx = i
+	}
+
+	leftCount := splitIdx
+	left.setHeader(old.btype(), leftCount)
+	nodeAppendRange(left, old, 0, 0, leftCount)
+
+	rightCount := nkeys-splitIdx
+	right.setHeader(old.btype(), rightCount)
+	nodeAppendRange(right, old, 0, splitIdx, rightCount)
+}
+
+// split a node if it's too big this results in 3 nodes.
+func nodeSplit3(old BNode) (uint16, [3]BNode) {
+	if old.nbytes() <= BTREE_PAGE_SIZE {
+		old := old[:BTREE_PAGE_SIZE]
+		return 1, [3]BNode{old}
+	}
+
+	left := BNode(make([]byte, 2*BTREE_PAGE_SIZE)) // might be split later
+	right := BNode(make([]byte, BTREE_PAGE_SIZE))
+	nodeSplit2(left, right, old)
+	if left.nbytes() <= BTREE_PAGE_SIZE {
+		left := left[:BTREE_PAGE_SIZE]
+		return 2, [3]BNode{left, right} // 2 nodes
+	}
+	leftleft := BNode(make([]byte, BTREE_PAGE_SIZE))
+	middle := BNode(make([]byte, BTREE_PAGE_SIZE))
+	nodeSplit2(leftleft, middle, left)
+	assert(leftleft.nbytes() <= BTREE_PAGE_SIZE)
+	return 3, [3]BNode{leftleft, middle, right}
 }
 
 func assert(condition bool) {
