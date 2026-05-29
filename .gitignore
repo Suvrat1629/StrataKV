@@ -1,0 +1,35 @@
+# ---- Go Binaries & Built Artifacts ----
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+# If you compile your CLI locally, ignore the executable name
+stratakv
+
+# ---- StrataKV Data Files (Crucial!) ----
+# This ensures you don't accidentally push your actual database files to GitHub
+*.db
+*.data
+*.log
+*.kv
+data/
+
+# ---- Test Coverages & Profiles ----
+*.out
+*.prof
+*.test
+
+# ---- Operating System Junk ----
+.DS_Store
+Thumbs.db
+
+# ---- IDEs and Editors ----
+.idea/
+.vscode/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
