@@ -3,8 +3,6 @@ package stratakv
 import (
 	"bytes"
 	"encoding/binary"
-
-	"github.com/Azure/azure-sdk-for-go/services/relay/mgmt/2016-07-01/relay"
 )
 
 // Global database limitations and sizing rules
@@ -173,6 +171,18 @@ func nodeAppendRange(new BNode, old BNode, dstNew uint16, srcOld uint16, n uint1
 	oldOffsetOfFirstItem := old.getOffset(srcOld)
 	relativeEndOffSet := oldOffsetOfEndItem-oldOffsetOfFirstItem
 	new.setOffset(dstNew+n, new.getOffset(dstNew)+relativeEndOffSet)
+}
+
+// replace a single link with one or multiple links
+func nodeReplaceKidN(tree *BTree, new BNode, old BNode, idx uint16, kids ...BNode) {
+	inc := uint16(len(kids))
+	new.setHeader(BNODE_NODE, old.nkeys()+inc-1)
+	nodeAppendRange(new, old, 0, 0, idx)
+	for i, node := range kids {
+		nodeAppendKV(new, idx+uint16(i), tree.new(node), node.getKey(0), nil)
+		//					 ^position	  ^pointer		 ^key			 ^val
+	}
+	nodeAppendRange(new, old, idx+inc, idx+1, old.nkeys()-(idx+1))
 }
 
 func assert(condition bool) {
