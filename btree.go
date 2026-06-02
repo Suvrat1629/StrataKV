@@ -3,7 +3,6 @@ package stratakv
 import (
 	"bytes"
 	"encoding/binary"
-
 )
 
 // Global database limitations and sizing rules
@@ -31,6 +30,8 @@ type BTree struct {
 	del func(uint64)        // deallocate a page
 }
 
+// --- Header accessors ---
+
 func (node BNode) btype() uint16 {
 	return binary.LittleEndian.Uint16(node[0:2])
 }
@@ -44,7 +45,12 @@ func (node BNode) setHeader(btype uint16, nkeys uint16) {
 	binary.LittleEndian.PutUint16(node[2:4], nkeys)
 }
 
-// pointers
+func (node BNode) nbytes() uint16 {
+	return node.kvPos(node.nkeys())
+}
+
+// --- Pointer accessors ---
+
 func (node BNode) getPtr(idx uint16) uint64 {
 	assert(idx < node.nkeys())
 	pos := HEADER + 8*idx
@@ -57,7 +63,8 @@ func (node BNode) setPtr(idx uint16, val uint64) {
 	binary.LittleEndian.PutUint64(node[pos:pos+8], val)
 }
 
-// offset list
+// --- Offset list accessors ---
+
 func offsetPos(node BNode, idx uint16) uint16 {
 	assert(1 <= idx && idx <= node.nkeys())
 	return HEADER + 8*node.nkeys() + 2*(idx-1)
@@ -81,6 +88,8 @@ func (node BNode) kvPos(idx uint16) uint16 {
 	return HEADER + 8*node.nkeys() + 2*node.nkeys() + node.getOffset(idx)
 }
 
+// --- KV accessors ---
+
 func (node BNode) getKey(idx uint16) []byte {
 	assert(idx < node.nkeys())
 	pos := node.kvPos(idx)
@@ -96,9 +105,7 @@ func (node BNode) getVal(idx uint16) []byte {
 	return node[pos+4+klen:][:vlen]
 }
 
-func (node BNode) nbytes() uint16 {
-	return node.kvPos(node.nkeys())
-}
+// --- Lookup ---
 
 // returns the first kid node whose range intersects the key
 // will implement binary search here later
@@ -119,20 +126,7 @@ func nodeLookupLE(node BNode, key []byte) uint16 {
 	return found
 }
 
-func leafInsert(new BNode, old BNode, idx uint16,	key []byte, val []byte) {
-	new.setHeader(BNODE_LEAF, old.nkeys()+1) // setup the header
-	nodeAppendRange(new, old, 0, 0, idx)
-	nodeAppendKV(new, idx, 0, key, val)
-	nodeAppendRange(new, old, idx+1, idx, old.nkeys()-idx)
-}
-
-// replace the value of an existing key (key already present at idx)
-func leafUpdate(new BNode, old BNode, idx uint16, key []byte, val []byte) {
-	new.setHeader(BNODE_LEAF, old.nkeys())
-	nodeAppendRange(new, old, 0, 0, idx)
-	nodeAppendKV(new, idx, 0, key, val)
-	nodeAppendRange(new, old, idx+1, idx+1, old.nkeys()-(idx+1))
-}
+// --- Node building primitives ---
 
 // copy a KV into the position
 func nodeAppendKV(new BNode, idx uint16, ptr uint64, key []byte, val []byte){
@@ -182,6 +176,31 @@ func nodeAppendRange(new BNode, old BNode, dstNew uint16, srcOld uint16, n uint1
 	new.setOffset(dstNew+n, new.getOffset(dstNew)+relativeEndOffSet)
 }
 
+// --- Leaf operations ---
+
+func leafInsert(new BNode, old BNode, idx uint16,	key []byte, val []byte) {
+	new.setHeader(BNODE_LEAF, old.nkeys()+1) // setup the header
+	nodeAppendRange(new, old, 0, 0, idx)
+	nodeAppendKV(new, idx, 0, key, val)
+	nodeAppendRange(new, old, idx+1, idx, old.nkeys()-idx)
+}
+
+// replace the value of an existing key (key already present at idx)
+func leafUpdate(new BNode, old BNode, idx uint16, key []byte, val []byte) {
+	new.setHeader(BNODE_LEAF, old.nkeys())
+	nodeAppendRange(new, old, 0, 0, idx)
+	nodeAppendKV(new, idx, 0, key, val)
+	nodeAppendRange(new, old, idx+1, idx+1, old.nkeys()-(idx+1))
+}
+
+func leafDelete(new BNode, old BNode, idx uint16){
+	new.setHeader(BNODE_LEAF, old.nkeys()-1)
+	nodeAppendRange(new, old, 0, 0, idx)
+	nodeAppendRange(new, old, idx, idx+1, old.nkeys()-(idx+1))
+}
+
+// --- Internal node child replacement ---
+
 // replace a single link with one or multiple links
 func nodeReplaceKidN(tree *BTree, new BNode, old BNode, idx uint16, kids ...BNode) {
 	inc := uint16(len(kids))
@@ -193,6 +212,15 @@ func nodeReplaceKidN(tree *BTree, new BNode, old BNode, idx uint16, kids ...BNod
 	}
 	nodeAppendRange(new, old, idx+inc, idx+1, old.nkeys()-(idx+1))
 }
+
+func nodeReplace2Kid(new BNode, old BNode, idx uint16, ptr uint64, key []byte){
+	new.setHeader(BNODE_NODE, old.nkeys()-1)
+	nodeAppendRange(new, old, 0, 0, idx)
+	nodeAppendKV(new, idx, ptr, nil, nil)
+	nodeAppendRange(new, old, idx+1, idx+2, old.nkeys()-(idx+2))
+}
+
+// --- Split and merge ---
 
 // split a oversized node into 2 so that the 2nd node always fits on a page
 func nodeSplit2(left ,right, old BNode) {
@@ -240,6 +268,38 @@ func nodeSplit3(old BNode) (uint16, [3]BNode) {
 	return 3, [3]BNode{leftleft, middle, right}
 }
 
+func nodeMerge(new BNode, left BNode, right BNode){
+	new.setHeader(left.btype(), left.nkeys()+right.nkeys())
+	nodeAppendRange(new, left, 0, 0, left.nkeys())
+	nodeAppendRange(new, left, left.nkeys(), 0, right.nkeys())
+}
+
+func shouldMerge(tree *BTree, node BNode, idx uint16, updated BNode) (int, BNode) {
+	if updated.nbytes() > BTREE_PAGE_SIZE/4 {
+		return 0, BNode{}
+	}
+
+	if idx>0{
+		sibling := BNode(tree.get(node.getPtr(idx-1)))
+		merged := sibling.nbytes() + updated.nbytes() - HEADER
+		if merged <= BTREE_PAGE_SIZE {
+			return -1, sibling
+		}
+	}
+
+	if idx+1 < node.nkeys() {
+		sibling := BNode(tree.get(node.getPtr(idx+1)))
+		merged := sibling.nbytes() + updated.nbytes() - HEADER
+		if merged <= BTREE_PAGE_SIZE {
+			 return +1, sibling
+		}
+	}
+
+	return 0, BNode{}
+}
+
+// --- Recursive tree operations ---
+
 // insert a KV into a node, the result might be split.
 // the caller is responsible for deallocating the input node
 // and splitting and allocating result nodes.
@@ -276,6 +336,58 @@ func nodeInsert(tree *BTree, new BNode, node BNode, idx uint16, key []byte, val 
 	nodeReplaceKidN(tree, new, node, idx, split[:nsplit]...)
 }
 
+func treeDelete(tree *BTree, node BNode, key []byte) BNode {
+	idx := nodeLookupLE(node, key)
+	switch node.btype() {
+	case BNODE_LEAF:
+		if !bytes.Equal(key, node.getKey(idx)) {
+			return BNode{} // not found
+		}
+		new := BNode(make([]byte, BTREE_PAGE_SIZE))
+		leafDelete(new, node, idx)
+		return new
+	case BNODE_NODE:
+		return nodeDelete(tree, node, idx, key)
+	default:
+		panic("bad node!")
+	}
+}
+
+func nodeDelete(tree *BTree, node BNode, idx uint16, key []byte) BNode {
+	// recurse into the kid
+	kptr := node.getPtr(idx)
+	updated := treeDelete(tree, tree.get(kptr), key)
+	if len(updated) == 0 {
+		return BNode{}
+	}
+	tree.del(kptr)
+
+	new := BNode(make([]byte, BTREE_PAGE_SIZE))
+
+	//check for merging
+	mergeDir, sibling := shouldMerge(tree, node, idx, updated)
+	switch {
+	case mergeDir<0:
+		merged := BNode(make([]byte, BTREE_PAGE_SIZE))
+		nodeMerge(merged, sibling, updated)
+		tree.del(node.getPtr(idx-1))
+		nodeReplace2Kid(new, node, idx-1, tree.new(merged), merged.getKey(0))
+	case mergeDir>0:
+		merged := BNode(make([]byte, BTREE_PAGE_SIZE))
+		nodeMerge(merged, updated, sibling)
+		tree.del(node.getPtr(idx+1))
+		nodeReplace2Kid(new, node, idx, tree.new(merged), merged.getKey(0))
+	case mergeDir==0 && updated.nkeys()==0:
+		assert(node.nkeys()==1 && idx==0)
+		new.setHeader(BNODE_NODE, 0)
+	case mergeDir == 0 && updated.nkeys()>0:
+		nodeReplaceKidN(tree, new, node, idx, updated)
+	}
+	return new
+}
+
+// --- Utilities ---
+
 func assert(condition bool) {
 	if !condition {
 		panic("database structural assertion failed")
@@ -285,4 +397,55 @@ func assert(condition bool) {
 func init() {
 	node1max := HEADER + 8 + 2 + 4 + BTREE_MAX_KEY_SIZE + BTREE_MAX_VALUE_SIZE
 	assert(node1max <= BTREE_PAGE_SIZE)
+}
+
+// --- Public BTree API ---
+
+// Insert a new key or update an existing key
+func (tree *BTree) Insert(key []byte, val []byte) {
+	if tree.root == 0 {
+		root := BNode(make([]byte, BTREE_PAGE_SIZE))
+		root.setHeader(BNODE_LEAF, 2)
+		nodeAppendKV(root, 0, 0, nil, nil)
+		nodeAppendKV(root, 1, 0, key, val)
+		tree.root = tree.new(root)
+		return
+	}
+
+	node := treeInsert(tree, tree.get(tree.root), key, val)
+	nsplit, split := nodeSplit3(node)
+	tree.del(tree.root)
+	if nsplit > 1 {
+		// the root was split so we need to add a new level here
+		root := BNode(make([]byte, BTREE_PAGE_SIZE))
+		root.setHeader(BNODE_NODE, nsplit)
+		for i, knode := range split[:nsplit] {
+			ptr, key := tree.new(knode), knode.getKey(0)
+			nodeAppendKV(root, uint16(i), ptr, key, nil)
+		}
+		tree.root = tree.new(root)
+	} else {
+		tree.root = tree.new(split[0])
+	}
+}
+
+func (tree *BTree) Delete(key []byte) bool {
+	assert(len(key)!=0)
+	assert(len(key)<=BTREE_MAX_KEY_SIZE)
+	if tree.root==0{
+		return false
+	}
+
+	updated := treeDelete(tree, tree.get(tree.root), key)
+	if len(updated) == 0{
+		return false
+	}
+
+	tree.del(tree.root)
+	if updated.btype() == BNODE_NODE && updated.nkeys()==1{
+		tree.root = updated.getPtr(0)
+	} else {
+		tree.root = tree.new(updated)
+	}
+	return true
 }
