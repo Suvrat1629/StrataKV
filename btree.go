@@ -420,6 +420,9 @@ func (tree *BTree) Get(key []byte) ([]byte, bool){
 	if tree.root == 0 {
 		return nil, false
 	}
+	if len(key) == 0 {
+		return nil, false
+	}
 	return treeGet(tree, tree.get(tree.root), key)
 }
 
