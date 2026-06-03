@@ -327,6 +327,21 @@ func treeInsert(tree *BTree, node BNode, key []byte, val []byte) BNode {
 	return new
 }
 
+func treeGet(tree *BTree, node BNode, key []byte) ([]byte, bool) {
+	idx := nodeLookupLE(node, key)
+	switch node.btype() {
+	case BNODE_LEAF:
+		if bytes.Equal(key, node.getKey(idx)){
+			return node.getVal(idx), true
+		}
+		return nil, false
+	case BNODE_NODE:
+		return treeGet(tree, tree.get(node.getPtr(idx)), key)
+	default:
+		panic("bad node")
+	}
+}
+
 func nodeInsert(tree *BTree, new BNode, node BNode, idx uint16, key []byte, val []byte) {
 	kptr := node.getPtr(idx)
 	knode := treeInsert(tree, tree.get(kptr), key, val)
@@ -400,6 +415,13 @@ func init() {
 }
 
 // --- Public BTree API ---
+
+func (tree *BTree) Get(key []byte) ([]byte, bool){
+	if tree.root == 0 {
+		return nil, false
+	}
+	return treeGet(tree, tree.get(tree.root), key)
+}
 
 // Insert a new key or update an existing key
 func (tree *BTree) Insert(key []byte, val []byte) {
