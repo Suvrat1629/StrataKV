@@ -50,6 +50,11 @@ func (c *C) del(key string) bool{
 	return c.tree.Delete([]byte(key))
 }
 
+func (c *C) get(key string) (string, bool) {
+	val, ok := c.tree.Get([]byte(key))
+	return string(val), ok
+}
+
 func nodeVerify(t *testing.T, c *C, node BNode) {
 	nkeys := node.nkeys()
 	if nkeys<1{
@@ -86,6 +91,18 @@ func (c *C) verify(t *testing.T) {
 		return
 	}
 	nodeVerify(t, c, BNode(c.tree.get(c.tree.root)))
+}
+
+func (c *C) verifyGet(t *testing.T) {
+	for k, want := range c.ref {
+		got, ok := c.get(k)
+		if !ok {
+			t.Fatalf("Get(%q): not found, expected %q", k, want)
+		}
+		if got != want {
+			t.Fatalf("Get(%q): got %q, want %q", k, got, want)
+		}
+	}
 }
 
 func nodeDump(c *C, node BNode, out map[string]string) {
@@ -174,4 +191,35 @@ func TestDeleteMissing(t *testing.T) {
 		t.Fatal("deleting a missing key should return false")
 	}
 	c.verify(t)
+}
+
+func TestGet(t *testing.T) {
+	c := newC()
+
+	if _, ok := c.get("anything"); ok {
+		t.Fatalf("Get on empty tree should miss")
+	}
+
+	for i := 0; i < 200; i++ {
+		c.add(fmt.Sprintf("key-%04d", i), fmt.Sprintf("value-%0500d", i))
+	}
+	c.verify(t)
+	c.verifyGet(t)
+
+	for _, miss := range []string{"", "key", "key-0000-x", "zzzz", "key-9999"} {
+		if _, ok := c.get(miss); ok {
+			t.Fatalf("Get(%q) should miss but hit", miss)
+		}
+	}
+
+	c.add("key-0100", "updated-value")
+	if got, _ := c.get("key-0100"); got != "updated-value" {
+		t.Fatalf("after update Get got %q", got)
+	}
+
+	c.del("key-0100")
+	if _, ok := c.get("key-0100"); ok {
+		t.Fatalf("Get after delete should miss")
+	}
+	c.verifyGet(t)
 }
