@@ -161,7 +161,7 @@ func nodeAppendRange(new BNode, old BNode, dstNew uint16, srcOld uint16, n uint1
 
 	copy(new[dstBegin:dstBegin+chunkLen], old[srcBegin:srcEnd])
 
-	for i:= uint16(0);i<n;i++ {
+	for i:= uint16(1);i<n;i++ {
 		oldOffsetOfItem := old.getOffset(srcOld+i)
 		oldOffsetOfFirstItem := old.getOffset(srcOld)
 
@@ -216,7 +216,7 @@ func nodeReplaceKidN(tree *BTree, new BNode, old BNode, idx uint16, kids ...BNod
 func nodeReplace2Kid(new BNode, old BNode, idx uint16, ptr uint64, key []byte){
 	new.setHeader(BNODE_NODE, old.nkeys()-1)
 	nodeAppendRange(new, old, 0, 0, idx)
-	nodeAppendKV(new, idx, ptr, nil, nil)
+	nodeAppendKV(new, idx, ptr, key, nil)
 	nodeAppendRange(new, old, idx+1, idx+2, old.nkeys()-(idx+2))
 }
 
@@ -271,7 +271,7 @@ func nodeSplit3(old BNode) (uint16, [3]BNode) {
 func nodeMerge(new BNode, left BNode, right BNode){
 	new.setHeader(left.btype(), left.nkeys()+right.nkeys())
 	nodeAppendRange(new, left, 0, 0, left.nkeys())
-	nodeAppendRange(new, left, left.nkeys(), 0, right.nkeys())
+	nodeAppendRange(new, right, left.nkeys(), 0, right.nkeys())
 }
 
 func shouldMerge(tree *BTree, node BNode, idx uint16, updated BNode) (int, BNode) {
