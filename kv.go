@@ -21,20 +21,20 @@ type KV struct {
 		chunks [][]byte // multiple mmaps, can be non-contiguous
 	}
 	page struct {
-		flushed uint64   // database size in number of pages
-		nappend uint64   // number of pages to be appended
-		updates map[uint64][]byte 
+		flushed uint64 // database size in number of pages
+		nappend uint64 // number of pages to be appended
+		updates map[uint64][]byte
 	}
 	failed bool
 }
 
 type FreeList struct {
 	// callbacks for managing on-disk pages
-	get func(uint64) []byte	// read a page
-	new func([]byte) uint64 // append a new page
-	set func(uint64) []byte	// update an existing page
-	headPage uint64 // list head node
-	headSeq  uint64 // monotonic sequence number to idx into the list head
+	get      func(uint64) []byte // read a page
+	new      func([]byte) uint64 // append a new page
+	set      func(uint64) []byte // update an existing page
+	headPage uint64              // list head node
+	headSeq  uint64              // monotonic sequence number to idx into the list head
 	tailPage uint64
 	tailSeq  uint64
 	// in-mem states
@@ -42,7 +42,7 @@ type FreeList struct {
 }
 
 func seq2idx(seq uint64) int {
-	return int(seq%FREE_LIST_CAP)
+	return int(seq % FREE_LIST_CAP)
 }
 
 func (fl *FreeList) SetMaxSeq() {
@@ -56,9 +56,9 @@ func flPop(fl *FreeList) (ptr, head uint64) {
 	node := LNode(fl.get(fl.headPage))
 	ptr = node.getPtr(seq2idx(fl.headSeq))
 	fl.headSeq++
-	if seq2idx(fl.headSeq) == 0{
+	if seq2idx(fl.headSeq) == 0 {
 		head, fl.headPage = fl.headPage, node.getNext()
-		assert(fl.headPage !=0)
+		assert(fl.headPage != 0)
 	}
 	return
 }
@@ -76,14 +76,14 @@ func (fl *FreeList) PushTail(ptr uint64) {
 	fl.tailSeq++
 	if seq2idx(fl.tailSeq) == 0 {
 		next, head := flPop(fl)
-		if next == 0{
+		if next == 0 {
 			next = fl.new(make([]byte, BTREE_PAGE_SIZE))
 		}
 		LNode(fl.set(fl.tailPage)).setNext(next)
 		fl.tailPage = next
 		if head != 0 {
 			LNode(fl.set(fl.tailPage)).setPtr(0, head)
-			fl.tailSeq++;
+			fl.tailSeq++
 		}
 	}
 }
@@ -138,16 +138,16 @@ func extendMmap(db *KV, size int) error {
 }
 
 func (db *KV) pageAlloc(node []byte) uint64 {
-	if ptr := db.free.PopHead(); ptr!=0 { //check the free list
+	if ptr := db.free.PopHead(); ptr != 0 { //check the free list
 		db.page.updates[ptr] = node
 		return ptr
 	}
 	return db.pageAppend(node)
 }
 
-func (db *KV) pageWrite(ptr uint64) []byte{
-	if node, ok := db.page.updates[ptr]; ok{
-		return node;
+func (db *KV) pageWrite(ptr uint64) []byte {
+	if node, ok := db.page.updates[ptr]; ok {
+		return node
 	}
 	node := make([]byte, BTREE_PAGE_SIZE)
 	copy(node, db.pageReadFile(ptr))
@@ -167,7 +167,7 @@ func (db *KV) pageReadFile(ptr uint64) []byte {
 	for _, chunk := range db.mmap.chunks {
 		end := start + uint64(len(chunk))/BTREE_PAGE_SIZE
 		if ptr < end {
-			offset := BTREE_PAGE_SIZE * (ptr-start)
+			offset := BTREE_PAGE_SIZE * (ptr - start)
 			return chunk[offset : offset+BTREE_PAGE_SIZE]
 		}
 		start = end
@@ -183,13 +183,13 @@ func (db *KV) pageAppend(node []byte) uint64 {
 }
 
 func writePages(db *KV) error {
-	size := (int(db.page.flushed)+int(db.page.nappend))*BTREE_PAGE_SIZE
+	size := (int(db.page.flushed) + int(db.page.nappend)) * BTREE_PAGE_SIZE
 	if err := extendMmap(db, size); err != nil {
 		return err
 	}
 	for ptr, node := range db.page.updates {
-		offset := int64(ptr)*BTREE_PAGE_SIZE
-		if _, err := syscall.Pwrite(db.fd, node, offset); err!=nil {
+		offset := int64(ptr) * BTREE_PAGE_SIZE
+		if _, err := syscall.Pwrite(db.fd, node, offset); err != nil {
 			return err
 		}
 	}
@@ -331,7 +331,7 @@ func (db *KV) Open() error {
 	db.free.new = db.pageAppend
 	db.free.set = db.pageWrite
 
-	db.page.updates = map[uint64][]byte{} 
+	db.page.updates = map[uint64][]byte{}
 
 	fi, err := os.Stat(db.Path)
 	if err != nil {
@@ -374,13 +374,22 @@ func (db *KV) Set(key, val []byte) error {
 	return updateOrRevert(db, meta)
 }
 
+func (db *KV) Update(key []byte, val []byte, mode int) (bool, error) {
+	meta := saveMeta(db)
+	req := &UpdateReq{tree: &db.tree, Key: key, Val: val, Mode: mode}
+	if !db.tree.Update(req) {
+		return false, nil // mode condition not met (no-op)
+	}
+	return req.Added, updateOrRevert(db, meta)
+}
+
 func (db *KV) Del(key []byte) (bool, error) {
 	meta := saveMeta(db)
 	deleted := db.tree.Delete(key)
 	return deleted, updateOrRevert(db, meta)
 }
 
-//node format:
+// node format:
 // | next | pointers | unused |
 // |  8B  |  n*8B    |  ....  |
 type LNode []byte
@@ -397,8 +406,8 @@ func (node LNode) setNext(next uint64) {
 	binary.LittleEndian.PutUint64(node[0:8], next)
 }
 
-func (node LNode) getPtr(idx int) uint64{
-	pos := FREE_LIST_HEADER+8*idx
+func (node LNode) getPtr(idx int) uint64 {
+	pos := FREE_LIST_HEADER + 8*idx
 	return binary.LittleEndian.Uint64(node[pos:])
 }
 

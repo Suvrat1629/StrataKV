@@ -129,7 +129,7 @@ func nodeLookupLE(node BNode, key []byte) uint16 {
 // --- Node building primitives ---
 
 // copy a KV into the position
-func nodeAppendKV(new BNode, idx uint16, ptr uint64, key []byte, val []byte){
+func nodeAppendKV(new BNode, idx uint16, ptr uint64, key []byte, val []byte) {
 	// ptrs
 	new.setPtr(idx, ptr)
 
@@ -145,24 +145,24 @@ func nodeAppendKV(new BNode, idx uint16, ptr uint64, key []byte, val []byte){
 }
 
 func nodeAppendRange(new BNode, old BNode, dstNew uint16, srcOld uint16, n uint16) {
-	if n==0 {
+	if n == 0 {
 		return
 	}
 
-	for i:=uint16(0);i<n;i++ {
+	for i := uint16(0); i < n; i++ {
 		new.setPtr(dstNew+i, old.getPtr(srcOld+i))
 	}
 
 	srcBegin := old.kvPos(srcOld)
-	srcEnd := old.kvPos(srcOld+n)
-	chunkLen := srcEnd-srcBegin
+	srcEnd := old.kvPos(srcOld + n)
+	chunkLen := srcEnd - srcBegin
 
 	dstBegin := new.kvPos(dstNew)
 
 	copy(new[dstBegin:dstBegin+chunkLen], old[srcBegin:srcEnd])
 
-	for i:= uint16(1);i<n;i++ {
-		oldOffsetOfItem := old.getOffset(srcOld+i)
+	for i := uint16(1); i < n; i++ {
+		oldOffsetOfItem := old.getOffset(srcOld + i)
 		oldOffsetOfFirstItem := old.getOffset(srcOld)
 
 		relativeOffset := oldOffsetOfItem - oldOffsetOfFirstItem
@@ -170,15 +170,15 @@ func nodeAppendRange(new BNode, old BNode, dstNew uint16, srcOld uint16, n uint1
 		new.setOffset(dstNew+i, new.getOffset(dstNew)+relativeOffset)
 	}
 
-	oldOffsetOfEndItem := old.getOffset(srcOld+n)
+	oldOffsetOfEndItem := old.getOffset(srcOld + n)
 	oldOffsetOfFirstItem := old.getOffset(srcOld)
-	relativeEndOffSet := oldOffsetOfEndItem-oldOffsetOfFirstItem
+	relativeEndOffSet := oldOffsetOfEndItem - oldOffsetOfFirstItem
 	new.setOffset(dstNew+n, new.getOffset(dstNew)+relativeEndOffSet)
 }
 
 // --- Leaf operations ---
 
-func leafInsert(new BNode, old BNode, idx uint16,	key []byte, val []byte) {
+func leafInsert(new BNode, old BNode, idx uint16, key []byte, val []byte) {
 	new.setHeader(BNODE_LEAF, old.nkeys()+1) // setup the header
 	nodeAppendRange(new, old, 0, 0, idx)
 	nodeAppendKV(new, idx, 0, key, val)
@@ -193,7 +193,7 @@ func leafUpdate(new BNode, old BNode, idx uint16, key []byte, val []byte) {
 	nodeAppendRange(new, old, idx+1, idx+1, old.nkeys()-(idx+1))
 }
 
-func leafDelete(new BNode, old BNode, idx uint16){
+func leafDelete(new BNode, old BNode, idx uint16) {
 	new.setHeader(BNODE_LEAF, old.nkeys()-1)
 	nodeAppendRange(new, old, 0, 0, idx)
 	nodeAppendRange(new, old, idx, idx+1, old.nkeys()-(idx+1))
@@ -213,7 +213,7 @@ func nodeReplaceKidN(tree *BTree, new BNode, old BNode, idx uint16, kids ...BNod
 	nodeAppendRange(new, old, idx+inc, idx+1, old.nkeys()-(idx+1))
 }
 
-func nodeReplace2Kid(new BNode, old BNode, idx uint16, ptr uint64, key []byte){
+func nodeReplace2Kid(new BNode, old BNode, idx uint16, ptr uint64, key []byte) {
 	new.setHeader(BNODE_NODE, old.nkeys()-1)
 	nodeAppendRange(new, old, 0, 0, idx)
 	nodeAppendKV(new, idx, ptr, key, nil)
@@ -223,9 +223,9 @@ func nodeReplace2Kid(new BNode, old BNode, idx uint16, ptr uint64, key []byte){
 // --- Split and merge ---
 
 // split a oversized node into 2 so that the 2nd node always fits on a page
-func nodeSplit2(left ,right, old BNode) {
+func nodeSplit2(left, right, old BNode) {
 	nkeys := old.nkeys()
-	assert(nkeys>=2)
+	assert(nkeys >= 2)
 
 	splitIdx := uint16(0)
 	for i := uint16(1); i < nkeys; i++ {
@@ -242,7 +242,7 @@ func nodeSplit2(left ,right, old BNode) {
 	left.setHeader(old.btype(), leftCount)
 	nodeAppendRange(left, old, 0, 0, leftCount)
 
-	rightCount := nkeys-splitIdx
+	rightCount := nkeys - splitIdx
 	right.setHeader(old.btype(), rightCount)
 	nodeAppendRange(right, old, 0, splitIdx, rightCount)
 }
@@ -268,7 +268,7 @@ func nodeSplit3(old BNode) (uint16, [3]BNode) {
 	return 3, [3]BNode{leftleft, middle, right}
 }
 
-func nodeMerge(new BNode, left BNode, right BNode){
+func nodeMerge(new BNode, left BNode, right BNode) {
 	new.setHeader(left.btype(), left.nkeys()+right.nkeys())
 	nodeAppendRange(new, left, 0, 0, left.nkeys())
 	nodeAppendRange(new, right, left.nkeys(), 0, right.nkeys())
@@ -279,8 +279,8 @@ func shouldMerge(tree *BTree, node BNode, idx uint16, updated BNode) (int, BNode
 		return 0, BNode{}
 	}
 
-	if idx>0{
-		sibling := BNode(tree.get(node.getPtr(idx-1)))
+	if idx > 0 {
+		sibling := BNode(tree.get(node.getPtr(idx - 1)))
 		merged := sibling.nbytes() + updated.nbytes() - HEADER
 		if merged <= BTREE_PAGE_SIZE {
 			return -1, sibling
@@ -288,10 +288,10 @@ func shouldMerge(tree *BTree, node BNode, idx uint16, updated BNode) (int, BNode
 	}
 
 	if idx+1 < node.nkeys() {
-		sibling := BNode(tree.get(node.getPtr(idx+1)))
+		sibling := BNode(tree.get(node.getPtr(idx + 1)))
 		merged := sibling.nbytes() + updated.nbytes() - HEADER
 		if merged <= BTREE_PAGE_SIZE {
-			 return +1, sibling
+			return +1, sibling
 		}
 	}
 
@@ -331,7 +331,7 @@ func treeGet(tree *BTree, node BNode, key []byte) ([]byte, bool) {
 	idx := nodeLookupLE(node, key)
 	switch node.btype() {
 	case BNODE_LEAF:
-		if bytes.Equal(key, node.getKey(idx)){
+		if bytes.Equal(key, node.getKey(idx)) {
 			return node.getVal(idx), true
 		}
 		return nil, false
@@ -382,20 +382,20 @@ func nodeDelete(tree *BTree, node BNode, idx uint16, key []byte) BNode {
 	//check for merging
 	mergeDir, sibling := shouldMerge(tree, node, idx, updated)
 	switch {
-	case mergeDir<0:
+	case mergeDir < 0:
 		merged := BNode(make([]byte, BTREE_PAGE_SIZE))
 		nodeMerge(merged, sibling, updated)
-		tree.del(node.getPtr(idx-1))
+		tree.del(node.getPtr(idx - 1))
 		nodeReplace2Kid(new, node, idx-1, tree.new(merged), merged.getKey(0))
-	case mergeDir>0:
+	case mergeDir > 0:
 		merged := BNode(make([]byte, BTREE_PAGE_SIZE))
 		nodeMerge(merged, updated, sibling)
-		tree.del(node.getPtr(idx+1))
+		tree.del(node.getPtr(idx + 1))
 		nodeReplace2Kid(new, node, idx, tree.new(merged), merged.getKey(0))
-	case mergeDir==0 && updated.nkeys()==0:
-		assert(node.nkeys()==1 && idx==0)
+	case mergeDir == 0 && updated.nkeys() == 0:
+		assert(node.nkeys() == 1 && idx == 0)
 		new.setHeader(BNODE_NODE, 0)
-	case mergeDir == 0 && updated.nkeys()>0:
+	case mergeDir == 0 && updated.nkeys() > 0:
 		nodeReplaceKidN(tree, new, node, idx, updated)
 	}
 	return new
@@ -416,7 +416,7 @@ func init() {
 
 // --- Public BTree API ---
 
-func (tree *BTree) Get(key []byte) ([]byte, bool){
+func (tree *BTree) Get(key []byte) ([]byte, bool) {
 	if tree.root == 0 {
 		return nil, false
 	}
@@ -455,22 +455,109 @@ func (tree *BTree) Insert(key []byte, val []byte) {
 }
 
 func (tree *BTree) Delete(key []byte) bool {
-	assert(len(key)!=0)
-	assert(len(key)<=BTREE_MAX_KEY_SIZE)
-	if tree.root==0{
+	assert(len(key) != 0)
+	assert(len(key) <= BTREE_MAX_KEY_SIZE)
+	if tree.root == 0 {
 		return false
 	}
 
 	updated := treeDelete(tree, tree.get(tree.root), key)
-	if len(updated) == 0{
+	if len(updated) == 0 {
 		return false
 	}
 
 	tree.del(tree.root)
-	if updated.btype() == BNODE_NODE && updated.nkeys()==1{
+	if updated.btype() == BNODE_NODE && updated.nkeys() == 1 {
 		tree.root = updated.getPtr(0)
 	} else {
 		tree.root = tree.new(updated)
 	}
 	return true
+}
+
+// --- Mode-aware update ---
+
+const (
+	MODE_UPSERT      = 0
+	MODE_UPDATE_ONLY = 1
+	MODE_INSERT_ONLY = 2
+)
+
+type UpdateReq struct {
+	tree *BTree
+	// out
+	Added bool // added a new key
+	// in
+	Key  []byte
+	Val  []byte
+	Mode int
+}
+
+func (tree *BTree) Update(req *UpdateReq) bool {
+	if tree.root == 0 {
+		if req.Mode == MODE_UPDATE_ONLY {
+			return false
+		}
+		// create the first node (mirrors BTree.Insert's empty-tree path)
+		root := BNode(make([]byte, BTREE_PAGE_SIZE))
+		root.setHeader(BNODE_LEAF, 2)
+		nodeAppendKV(root, 0, 0, nil, nil)
+		nodeAppendKV(root, 1, 0, req.Key, req.Val)
+		tree.root = tree.new(root)
+		req.Added = true
+		return true
+	}
+
+	node := treeInsertMode(tree, tree.get(tree.root), req)
+	if len(node) == 0 {
+		return false
+	}
+
+	nsplit, split := nodeSplit3(node)
+	tree.del(tree.root)
+	if nsplit > 1 {
+		root := BNode(make([]byte, BTREE_PAGE_SIZE))
+		root.setHeader(BNODE_NODE, nsplit)
+		for i, knode := range split[:nsplit] {
+			ptr, key := tree.new(knode), knode.getKey(0)
+			nodeAppendKV(root, uint16(i), ptr, key, nil)
+		}
+		tree.root = tree.new(root)
+	} else {
+		tree.root = tree.new(split[0])
+	}
+	return true
+}
+
+func treeInsertMode(tree *BTree, node BNode, req *UpdateReq) BNode {
+	new := BNode(make([]byte, 2*BTREE_PAGE_SIZE))
+	idx := nodeLookupLE(node, req.Key)
+
+	switch node.btype() {
+	case BNODE_LEAF:
+		if bytes.Equal(req.Key, node.getKey(idx)) {
+			if req.Mode == MODE_INSERT_ONLY {
+				return BNode{}
+			}
+			leafUpdate(new, node, idx, req.Key, req.Val)
+		} else {
+			if req.Mode == MODE_UPDATE_ONLY {
+				return BNode{}
+			}
+			leafInsert(new, node, idx+1, req.Key, req.Val)
+			req.Added = true
+		}
+	case BNODE_NODE:
+		kptr := node.getPtr(idx)
+		knode := treeInsertMode(tree, tree.get(kptr), req)
+		if len(knode) == 0 {
+			return BNode{}
+		}
+		nsplit, split := nodeSplit3(knode)
+		tree.del(kptr)
+		nodeReplaceKidN(tree, new, node, idx, split[:nsplit]...)
+	default:
+		panic("bad node!")
+	}
+	return new
 }

@@ -237,6 +237,73 @@ func TestKVMultipleReopens(t *testing.T) {
 	db.Close()
 }
 
+func TestTableRoundTrip(t *testing.T) {
+	path := t.TempDir() + "/t.db"
+	db := &DB{Path: path}
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tdef := &TableDef{
+		Name:  "users",
+		Cols:  []string{"id", "name"},
+		Types: []uint32{TYPE_INT64, TYPE_BYTES},
+		PKeys: 1,
+	}
+	if err := db.TableNew(tdef); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := (&Record{}).AddInt64("id", 1).AddStr("name", []byte("alice"))
+	if _, err := db.Insert("users", *rec); err != nil {
+		t.Fatal(err)
+	}
+
+	got := (&Record{}).AddInt64("id", 1)
+	ok, err := db.Get("users", got)
+	if err != nil || !ok {
+		t.Fatalf("Get: ok=%v err=%v", ok, err)
+	}
+	if string(got.Get("name").Str) != "alice" {
+		t.Fatalf("got name=%q", got.Get("name").Str)
+	}
+
+	// duplicate insert must be rejected
+	if _, err := db.Insert("users", *rec); err == nil {
+		t.Fatal("second Insert on same PK should fail")
+	}
+
+	// update and re-read
+	upd := (&Record{}).AddInt64("id", 1).AddStr("name", []byte("bob"))
+	if _, err := db.Update("users", *upd); err != nil {
+		t.Fatal(err)
+	}
+	got2 := (&Record{}).AddInt64("id", 1)
+	ok, err = db.Get("users", got2)
+	if err != nil || !ok {
+		t.Fatalf("Get after Update: ok=%v err=%v", ok, err)
+	}
+	if string(got2.Get("name").Str) != "bob" {
+		t.Fatalf("after Update got name=%q", got2.Get("name").Str)
+	}
+
+	// close and reopen — data must survive
+	db.Close()
+	db = &DB{Path: path}
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	got3 := (&Record{}).AddInt64("id", 1)
+	ok, err = db.Get("users", got3)
+	if err != nil || !ok {
+		t.Fatalf("Get after reopen: ok=%v err=%v", ok, err)
+	}
+	if string(got3.Get("name").Str) != "bob" {
+		t.Fatalf("after reopen got name=%q", got3.Get("name").Str)
+	}
+}
+
 // TestKVFuzzRefMap runs 500 random Set/Del/Get ops across a key space,
 // comparing every result against a reference map, with periodic reopens.
 func TestKVFuzzRefMap(t *testing.T) {
