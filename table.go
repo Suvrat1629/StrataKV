@@ -39,6 +39,20 @@ type DB struct {
 	kv   KV
 }
 
+// Scanner holds the state for an active range scan.
+// Cmp1 is the start-bound comparison, Cmp2 is the end-bound comparison.
+// For ascending scans Cmp1 > 0 and Cmp2 < 0; for descending, reversed.
+type Scanner struct {
+	Cmp1 int // CMP_?? — comparison for Key1 (start bound)
+	Cmp2 int // CMP_?? — comparison for Key2 (end bound)
+	Key1 Record
+	Key2 Record
+	// internal
+	tdef   *TableDef
+	iter   *BIter
+	keyEnd []byte // encoded end key for bound checks
+}
+
 // --- Internal table definitions ---
 
 var TDEF_META = &TableDef{
@@ -247,6 +261,33 @@ func (db *DB) execUpdate(table string, rec Record, mode int) (bool, error) {
 	return dbUpdate(db, tdef, rec, mode)
 }
 
+func dbScan(db *DB, tdef *TableDef, req *Scanner) error {
+	// Cmp1 and Cmp2 must have opposite signs: one side opens the range, the
+	// other closes it. Ascending: Cmp1 > 0 (GE/GT), Cmp2 < 0 (LE/LT).
+	// Descending: Cmp1 < 0 (LE/LT), Cmp2 > 0 (GE/GT).
+	switch {
+	case req.Cmp1 > 0 && req.Cmp2 < 0: // ascending
+	case req.Cmp1 < 0 && req.Cmp2 > 0: // descending
+	default:
+		return fmt.Errorf("bad range")
+	}
+
+	values1, err := checkRecord(tdef, req.Key1, tdef.PKeys)
+	if err != nil {
+		return err
+	}
+	values2, err := checkRecord(tdef, req.Key2, tdef.PKeys)
+	if err != nil {
+		return err
+	}
+
+	req.tdef = tdef
+	keyStart := encodeKey(nil, tdef.Prefix, values1[:tdef.PKeys])
+	req.keyEnd = encodeKey(nil, tdef.Prefix, values2[:tdef.PKeys])
+	req.iter = db.kv.tree.Seek(keyStart, req.Cmp1)
+	return nil
+}
+
 // --- Public API ---
 
 func (db *DB) Get(table string, rec *Record) (bool, error) {
@@ -284,6 +325,14 @@ func (db *DB) Delete(table string, rec Record) (bool, error) {
 	}
 	key := encodeKey(nil, tdef.Prefix, values[:tdef.PKeys])
 	return db.kv.Del(key)
+}
+
+func (db *DB) Scan(table string, req *Scanner) error {
+	tdef := getTableDef(db, table)
+	if tdef == nil {
+		return fmt.Errorf("table not found: %s", table)
+	}
+	return dbScan(db, tdef, req)
 }
 
 func (db *DB) TableNew(tdef *TableDef) error {
@@ -354,4 +403,36 @@ func tableDefCheck(tdef *TableDef) error {
 		}
 	}
 	return nil
+}
+
+// --- Scanner ---
+
+func (sc *Scanner) Valid() bool {
+	if !sc.iter.Valid() {
+		return false
+	}
+	key, _ := sc.iter.Deref()
+	return cmpOK(key, sc.Cmp2, sc.keyEnd)
+}
+
+func (sc *Scanner) Next() {
+	assert(sc.Valid())
+	if sc.Cmp1 > 0 {
+		sc.iter.Next()
+	} else {
+		sc.iter.Prev()
+	}
+}
+
+func (sc *Scanner) Deref(rec *Record) {
+	assert(sc.Valid())
+	tdef := sc.tdef
+	key, val := sc.iter.Deref()
+	rec.Cols = tdef.Cols
+	rec.Vals = make([]Value, len(tdef.Cols))
+	for i := range rec.Vals {
+		rec.Vals[i].Type = tdef.Types[i]
+	}
+	decodeValues(key[4:], rec.Vals[:tdef.PKeys]) // skip 4-byte table prefix
+	decodeValues(val, rec.Vals[tdef.PKeys:])
 }
