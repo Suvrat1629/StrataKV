@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"slices"
 )
 
 // Column types
@@ -27,11 +28,11 @@ type Record struct {
 }
 
 type TableDef struct {
-	Name   string
-	Types  []uint32
-	Cols   []string
-	PKeys  int    // number of primary-key columns (always the first PKeys cols)
-	Prefix uint32 // auto-assigned B-tree key prefix
+	Name     string
+	Types    []uint32   // column types
+	Cols     []string   // column names; PK columns come first
+	Indexes  [][]string // Indexes[0] is the primary key; rest are secondary indexes
+	Prefixes []uint32   // one B-tree prefix per index, auto-assigned
 }
 
 type DB struct {
@@ -48,7 +49,9 @@ type Scanner struct {
 	Key1 Record
 	Key2 Record
 	// internal
+	db     *DB
 	tdef   *TableDef
+	index  int // which index is being scanned (0 = primary)
 	iter   *BIter
 	keyEnd []byte // encoded end key for bound checks
 }
@@ -56,19 +59,19 @@ type Scanner struct {
 // --- Internal table definitions ---
 
 var TDEF_META = &TableDef{
-	Prefix: 1,
-	Name:   "@meta",
-	Types:  []uint32{TYPE_BYTES, TYPE_BYTES},
-	Cols:   []string{"key", "val"},
-	PKeys:  1,
+	Prefixes: []uint32{1},
+	Name:     "@meta",
+	Types:    []uint32{TYPE_BYTES, TYPE_BYTES},
+	Cols:     []string{"key", "val"},
+	Indexes:  [][]string{{"key"}},
 }
 
 var TDEF_TABLE = &TableDef{
-	Prefix: 2,
-	Name:   "@table",
-	Types:  []uint32{TYPE_BYTES, TYPE_BYTES},
-	Cols:   []string{"name", "def"},
-	PKeys:  1,
+	Prefixes: []uint32{2},
+	Name:     "@table",
+	Types:    []uint32{TYPE_BYTES, TYPE_BYTES},
+	Cols:     []string{"name", "def"},
+	Indexes:  [][]string{{"name"}},
 }
 
 // --- Record helpers ---
@@ -115,8 +118,17 @@ func encodeKey(out []byte, prefix uint32, vals []Value) []byte {
 	return out
 }
 
+func encodeKeyPartial(out []byte, prefix uint32, vals []Value, cmp int) []byte {
+	out = encodeKey(out, prefix, vals)
+	if cmp == CMP_GT || cmp == CMP_LE {
+		out = append(out, 0xff) // unreachable +infinity sentinel
+	}
+	return out
+}
+
 func encodeValues(out []byte, vals []Value) []byte {
 	for _, v := range vals {
+		out = append(out, byte(v.Type)) // type tag; TYPE_BYTES=1, TYPE_INT64=2 — never 0xff
 		switch v.Type {
 		case TYPE_INT64:
 			var b [8]byte
@@ -153,6 +165,7 @@ func escapeString(in []byte) []byte {
 func decodeValues(in []byte, out []Value) {
 	pos := 0
 	for i := range out {
+		pos++ // skip type tag
 		switch out[i].Type {
 		case TYPE_INT64:
 			u := binary.BigEndian.Uint64(in[pos : pos+8])
@@ -189,9 +202,9 @@ func unescapeString(in []byte) []byte {
 // --- Internal helpers ---
 
 // checkRecord reorders and validates the record against the schema.
-// n must be either tdef.PKeys (PK-only lookup) or len(tdef.Cols) (full row).
+// n must be either len(tdef.Indexes[0]) (PK-only) or len(tdef.Cols) (full row).
 func checkRecord(tdef *TableDef, rec Record, n int) ([]Value, error) {
-	if n != tdef.PKeys && n != len(tdef.Cols) {
+	if n != len(tdef.Indexes[0]) && n != len(tdef.Cols) {
 		return nil, fmt.Errorf("checkRecord: bad n=%d", n)
 	}
 	values := make([]Value, len(tdef.Cols))
@@ -225,32 +238,125 @@ func getTableDef(db *DB, name string) *TableDef {
 }
 
 func dbGet(db *DB, tdef *TableDef, rec *Record) (bool, error) {
-	values, err := checkRecord(tdef, *rec, tdef.PKeys)
+	npk := len(tdef.Indexes[0])
+	values, err := checkRecord(tdef, *rec, npk)
 	if err != nil {
 		return false, err
 	}
-	key := encodeKey(nil, tdef.Prefix, values[:tdef.PKeys])
+	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
 	val, ok := db.kv.Get(key)
 	if !ok {
 		return false, nil
 	}
-	for i := tdef.PKeys; i < len(tdef.Cols); i++ {
+	for i := npk; i < len(tdef.Cols); i++ {
 		values[i].Type = tdef.Types[i]
 	}
-	decodeValues(val, values[tdef.PKeys:])
+	decodeValues(val, values[npk:])
 	rec.Cols = tdef.Cols
 	rec.Vals = values
 	return true, nil
 }
 
 func dbUpdate(db *DB, tdef *TableDef, rec Record, mode int) (bool, error) {
+	npk := len(tdef.Indexes[0])
 	values, err := checkRecord(tdef, rec, len(tdef.Cols))
 	if err != nil {
 		return false, err
 	}
-	key := encodeKey(nil, tdef.Prefix, values[:tdef.PKeys])
-	val := encodeValues(nil, values[tdef.PKeys:])
-	return db.kv.Update(key, val, mode)
+	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
+	val := encodeValues(nil, values[npk:])
+
+	req := &UpdateReq{Key: key, Val: val, Mode: mode}
+	if _, err = db.kv.Update(req); err != nil {
+		return false, err
+	}
+
+	if req.Updated && !req.Added && len(tdef.Indexes) > 1 {
+		oldVals := make([]Value, len(tdef.Cols)-npk)
+		for i := range oldVals {
+			oldVals[i].Type = tdef.Types[npk+i]
+		}
+		decodeValues(req.Old, oldVals)
+		oldFull := make([]Value, len(tdef.Cols))
+		copy(oldFull[:npk], values[:npk]) // PK unchanged
+		copy(oldFull[npk:], oldVals)
+		if err := deleteIndexKeys(db, tdef, oldFull); err != nil {
+			return false, err
+		}
+	}
+	if req.Updated && len(tdef.Indexes) > 1 {
+		if err := addIndexKeys(db, tdef, values); err != nil {
+			return false, err
+		}
+	}
+
+	return req.Updated, nil
+}
+
+func colMap(tdef *TableDef) map[string]int {
+	m := make(map[string]int, len(tdef.Cols))
+	for i, col := range tdef.Cols {
+		m[col] = i
+	}
+	return m
+}
+
+func indexRecord(tdef *TableDef, index int, rec Record) []Value {
+	cm := colMap(tdef)
+	ncols := len(rec.Cols)
+	vals := make([]Value, ncols)
+	for i, col := range tdef.Indexes[index][:ncols] {
+		pos := cm[col]
+		vals[i].Type = tdef.Types[pos]
+		if v := rec.Get(col); v != nil {
+			vals[i] = *v
+			vals[i].Type = tdef.Types[pos]
+		}
+	}
+	return vals
+}
+
+func indexKey(tdef *TableDef, index int, vals []Value) []byte {
+	cm := colMap(tdef)
+	indexCols := tdef.Indexes[index]
+	pkCols := tdef.Indexes[0]
+
+	inIndex := make(map[string]bool, len(indexCols))
+	for _, col := range indexCols {
+		inIndex[col] = true
+	}
+
+	combined := make([]Value, 0, len(indexCols)+len(pkCols))
+	for _, col := range indexCols {
+		combined = append(combined, vals[cm[col]])
+	}
+	for _, col := range pkCols {
+		if !inIndex[col] {
+			combined = append(combined, vals[cm[col]])
+		}
+	}
+	return encodeKey(nil, tdef.Prefixes[index], combined)
+}
+
+func addIndexKeys(db *DB, tdef *TableDef, vals []Value) error {
+	for i := 1; i < len(tdef.Indexes); i++ {
+		req := &UpdateReq{Key: indexKey(tdef, i, vals), Val: nil, Mode: MODE_UPSERT}
+		if _, err := db.kv.Update(req); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deleteIndexKeys(db *DB, tdef *TableDef, vals []Value) error {
+	for i := 1; i < len(tdef.Indexes); i++ {
+		deleted, err := db.kv.Del(indexKey(tdef, i, vals))
+		if err != nil {
+			return err
+		}
+		assert(deleted)
+	}
+	return nil
 }
 
 func (db *DB) execUpdate(table string, rec Record, mode int) (bool, error) {
@@ -272,18 +378,23 @@ func dbScan(db *DB, tdef *TableDef, req *Scanner) error {
 		return fmt.Errorf("bad range")
 	}
 
-	values1, err := checkRecord(tdef, req.Key1, tdef.PKeys)
-	if err != nil {
-		return err
+	isCovered := func(index []string) bool {
+		key := req.Key1.Cols
+		return len(index) >= len(key) && slices.Equal(index[:len(key)], key)
 	}
-	values2, err := checkRecord(tdef, req.Key2, tdef.PKeys)
-	if err != nil {
-		return err
+	req.index = slices.IndexFunc(tdef.Indexes, isCovered)
+	if req.index < 0 {
+		return fmt.Errorf("no index covers query columns: %v", req.Key1.Cols)
 	}
 
+	req.db = db
 	req.tdef = tdef
-	keyStart := encodeKey(nil, tdef.Prefix, values1[:tdef.PKeys])
-	req.keyEnd = encodeKey(nil, tdef.Prefix, values2[:tdef.PKeys])
+
+	vals1 := indexRecord(tdef, req.index, req.Key1)
+	vals2 := indexRecord(tdef, req.index, req.Key2)
+
+	keyStart := encodeKeyPartial(nil, tdef.Prefixes[req.index], vals1, req.Cmp1)
+	req.keyEnd = encodeKeyPartial(nil, tdef.Prefixes[req.index], vals2, req.Cmp2)
 	req.iter = db.kv.tree.Seek(keyStart, req.Cmp1)
 	return nil
 }
@@ -319,12 +430,41 @@ func (db *DB) Delete(table string, rec Record) (bool, error) {
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}
-	values, err := checkRecord(tdef, rec, tdef.PKeys)
+	return dbDelete(db, tdef, rec)
+}
+
+func dbDelete(db *DB, tdef *TableDef, rec Record) (bool, error) {
+	npk := len(tdef.Indexes[0])
+	values, err := checkRecord(tdef, rec, npk)
 	if err != nil {
 		return false, err
 	}
-	key := encodeKey(nil, tdef.Prefix, values[:tdef.PKeys])
-	return db.kv.Del(key)
+
+	var fullVals []Value
+	if len(tdef.Indexes) > 1 {
+		fullRec := Record{Cols: rec.Cols, Vals: append([]Value{}, rec.Vals...)}
+		ok, err := dbGet(db, tdef, &fullRec)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+		fullVals = fullRec.Vals // in tdef.Cols order
+	}
+
+	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
+	deleted, err := db.kv.Del(key)
+	if err != nil || !deleted {
+		return deleted, err
+	}
+
+	if len(tdef.Indexes) > 1 {
+		if err := deleteIndexKeys(db, tdef, fullVals); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (db *DB) Scan(table string, req *Scanner) error {
@@ -348,21 +488,25 @@ func (db *DB) TableNew(tdef *TableDef) error {
 		return fmt.Errorf("table exists: %s", tdef.Name)
 	}
 
-	// allocate a new prefix from the @meta counter
-	tdef.Prefix = TABLE_PREFIX_MIN
+	// allocate one prefix per index from the @meta counter
+	nextPrefix := uint32(TABLE_PREFIX_MIN)
 	meta := (&Record{}).AddStr("key", []byte("next_prefix"))
 	ok, err = dbGet(db, TDEF_META, meta)
 	assert(err == nil)
 	if ok {
-		tdef.Prefix = binary.LittleEndian.Uint32(meta.Get("val").Str)
-		assert(tdef.Prefix > TABLE_PREFIX_MIN)
+		nextPrefix = binary.LittleEndian.Uint32(meta.Get("val").Str)
+		assert(nextPrefix > TABLE_PREFIX_MIN)
 	} else {
 		meta.AddStr("val", make([]byte, 4))
+	}
+	tdef.Prefixes = make([]uint32, len(tdef.Indexes))
+	for i := range tdef.Indexes {
+		tdef.Prefixes[i] = nextPrefix + uint32(i)
 	}
 
 	// persist the updated counter
 	var buf [4]byte
-	binary.LittleEndian.PutUint32(buf[:], tdef.Prefix+1)
+	binary.LittleEndian.PutUint32(buf[:], nextPrefix+uint32(len(tdef.Indexes)))
 	meta.Get("val").Str = buf[:]
 	if _, err := dbUpdate(db, TDEF_META, *meta, MODE_UPSERT); err != nil {
 		return err
@@ -386,8 +530,8 @@ func tableDefCheck(tdef *TableDef) error {
 	if len(tdef.Cols) != len(tdef.Types) {
 		return fmt.Errorf("cols/types length mismatch")
 	}
-	if tdef.PKeys < 1 || tdef.PKeys > len(tdef.Cols) {
-		return fmt.Errorf("bad primary key count")
+	if len(tdef.Indexes) == 0 {
+		return fmt.Errorf("table must have at least one index")
 	}
 	seen := map[string]bool{}
 	for i, col := range tdef.Cols {
@@ -400,6 +544,21 @@ func tableDefCheck(tdef *TableDef) error {
 		seen[col] = true
 		if tdef.Types[i] != TYPE_BYTES && tdef.Types[i] != TYPE_INT64 {
 			return fmt.Errorf("column %s has unknown type %d", col, tdef.Types[i])
+		}
+	}
+	for i, index := range tdef.Indexes {
+		if len(index) == 0 {
+			return fmt.Errorf("index %d has no columns", i)
+		}
+		for _, col := range index {
+			if !seen[col] {
+				return fmt.Errorf("index %d references unknown column: %s", i, col)
+			}
+		}
+	}
+	for i, col := range tdef.Indexes[0] {
+		if tdef.Cols[i] != col {
+			return fmt.Errorf("primary key column %q must be at Cols[%d]", col, i)
 		}
 	}
 	return nil
@@ -427,12 +586,60 @@ func (sc *Scanner) Next() {
 func (sc *Scanner) Deref(rec *Record) {
 	assert(sc.Valid())
 	tdef := sc.tdef
-	key, val := sc.iter.Deref()
-	rec.Cols = tdef.Cols
-	rec.Vals = make([]Value, len(tdef.Cols))
-	for i := range rec.Vals {
-		rec.Vals[i].Type = tdef.Types[i]
+	npk := len(tdef.Indexes[0])
+
+	if sc.index == 0 {
+		key, val := sc.iter.Deref()
+		rec.Cols = tdef.Cols
+		rec.Vals = make([]Value, len(tdef.Cols))
+		for i := range rec.Vals {
+			rec.Vals[i].Type = tdef.Types[i]
+		}
+		decodeValues(key[4:], rec.Vals[:npk]) // skip 4-byte table prefix; decode PK
+		decodeValues(val, rec.Vals[npk:])
+		return
 	}
-	decodeValues(key[4:], rec.Vals[:tdef.PKeys]) // skip 4-byte table prefix
-	decodeValues(val, rec.Vals[tdef.PKeys:])
+
+	// secondary index: reconstruct the PK from the index key, then fetch the full row
+	key, _ := sc.iter.Deref()
+	cm := colMap(tdef)
+	indexCols := tdef.Indexes[sc.index]
+	pkCols := tdef.Indexes[0]
+
+	inIndex := make(map[string]bool, len(indexCols))
+	for _, col := range indexCols {
+		inIndex[col] = true
+	}
+	var extraCols []string
+	for _, col := range pkCols {
+		if !inIndex[col] {
+			extraCols = append(extraCols, col)
+		}
+	}
+
+	allVals := make([]Value, len(indexCols)+len(extraCols))
+	for i, col := range indexCols {
+		allVals[i].Type = tdef.Types[cm[col]]
+	}
+	for i, col := range extraCols {
+		allVals[len(indexCols)+i].Type = tdef.Types[cm[col]]
+	}
+	decodeValues(key[4:], allVals)
+
+	valMap := make(map[string]Value, len(allVals))
+	for i, col := range indexCols {
+		valMap[col] = allVals[i]
+	}
+	for i, col := range extraCols {
+		valMap[col] = allVals[len(indexCols)+i]
+	}
+
+	pkRec := Record{}
+	for _, col := range pkCols {
+		pkRec.Cols = append(pkRec.Cols, col)
+		pkRec.Vals = append(pkRec.Vals, valMap[col])
+	}
+	ok, err := dbGet(sc.db, tdef, &pkRec)
+	assert(err == nil && ok)
+	*rec = pkRec
 }

@@ -246,10 +246,10 @@ func TestTableRoundTrip(t *testing.T) {
 	defer db.Close()
 
 	tdef := &TableDef{
-		Name:  "users",
-		Cols:  []string{"id", "name"},
-		Types: []uint32{TYPE_INT64, TYPE_BYTES},
-		PKeys: 1,
+		Name:    "users",
+		Cols:    []string{"id", "name"},
+		Types:   []uint32{TYPE_INT64, TYPE_BYTES},
+		Indexes: [][]string{{"id"}},
 	}
 	if err := db.TableNew(tdef); err != nil {
 		t.Fatal(err)
@@ -301,6 +301,172 @@ func TestTableRoundTrip(t *testing.T) {
 	}
 	if string(got3.Get("name").Str) != "bob" {
 		t.Fatalf("after reopen got name=%q", got3.Get("name").Str)
+	}
+}
+
+func TestSecondaryIndex(t *testing.T) {
+	path := t.TempDir() + "/t.db"
+	db := &DB{Path: path}
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tdef := &TableDef{
+		Name:    "users",
+		Cols:    []string{"id", "name", "age"},
+		Types:   []uint32{TYPE_INT64, TYPE_BYTES, TYPE_INT64},
+		Indexes: [][]string{{"id"}, {"name"}},
+	}
+	if err := db.TableNew(tdef); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, name := range []string{"alice", "bob", "carol"} {
+		rec := (&Record{}).
+			AddInt64("id", int64(i+1)).
+			AddStr("name", []byte(name)).
+			AddInt64("age", int64(20+i))
+		if _, err := db.Insert("users", *rec); err != nil {
+			t.Fatalf("Insert %s: %v", name, err)
+		}
+	}
+
+	scanByName := func(name string) []Record {
+		t.Helper()
+		v := Value{Type: TYPE_BYTES, Str: []byte(name)}
+		sc := &Scanner{
+			Cmp1: CMP_GE,
+			Cmp2: CMP_LE,
+			Key1: Record{Cols: []string{"name"}, Vals: []Value{v}},
+			Key2: Record{Cols: []string{"name"}, Vals: []Value{v}},
+		}
+		if err := db.Scan("users", sc); err != nil {
+			t.Fatalf("Scan(%q): %v", name, err)
+		}
+		var recs []Record
+		for ; sc.Valid(); sc.Next() {
+			var rec Record
+			sc.Deref(&rec)
+			recs = append(recs, rec)
+		}
+		return recs
+	}
+
+	// find alice via secondary index
+	rows := scanByName("alice")
+	if len(rows) != 1 || rows[0].Get("id").I64 != 1 {
+		t.Fatalf("scan alice: got %v", rows)
+	}
+
+	// update alice's name → "dave": old secondary entry must vanish, new must appear
+	upd := (&Record{}).AddInt64("id", 1).AddStr("name", []byte("dave")).AddInt64("age", 20)
+	if _, err := db.Update("users", *upd); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if rows := scanByName("alice"); len(rows) != 0 {
+		t.Fatalf("old secondary entry 'alice' still present after rename")
+	}
+	rows = scanByName("dave")
+	if len(rows) != 1 || rows[0].Get("id").I64 != 1 {
+		t.Fatalf("new secondary entry 'dave' missing after rename, got %v", rows)
+	}
+
+	// delete bob: secondary entry for "bob" must be gone
+	del := (&Record{}).AddInt64("id", 2)
+	if deleted, err := db.Delete("users", *del); err != nil || !deleted {
+		t.Fatalf("Delete bob: deleted=%v err=%v", deleted, err)
+	}
+	if rows := scanByName("bob"); len(rows) != 0 {
+		t.Fatalf("secondary entry 'bob' still present after delete")
+	}
+
+	// carol must still be reachable
+	rows = scanByName("carol")
+	if len(rows) != 1 || rows[0].Get("id").I64 != 3 {
+		t.Fatalf("carol missing after unrelated delete, got %v", rows)
+	}
+}
+
+// TestCompositeSecondaryIndex tests a multi-column index where one of the index
+// columns is also part of the PK — exercising the extraCols dedup in indexKey
+// and the 0xff partial-key encoding in a true range scan.
+func TestCompositeSecondaryIndex(t *testing.T) {
+	path := t.TempDir() + "/t.db"
+	db := &DB{Path: path}
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// PK = (k1, k2); secondary index = (score, k2) — k2 overlaps PK.
+	// indexKey for the secondary must be: prefix | score | k2 | k1
+	// (k2 is in-index so only k1 is appended as the extra PK col).
+	tdef := &TableDef{
+		Name:    "items",
+		Cols:    []string{"k1", "k2", "score"},
+		Types:   []uint32{TYPE_INT64, TYPE_INT64, TYPE_INT64},
+		Indexes: [][]string{{"k1", "k2"}, {"score", "k2"}},
+	}
+	if err := db.TableNew(tdef); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := []struct{ k1, k2, score int64 }{
+		{1, 10, 5},
+		{2, 10, 15},
+		{3, 20, 15},
+		{4, 20, 25},
+	}
+	for _, r := range rows {
+		rec := (&Record{}).AddInt64("k1", r.k1).AddInt64("k2", r.k2).AddInt64("score", r.score)
+		if _, err := db.Insert("items", *rec); err != nil {
+			t.Fatalf("Insert (%d,%d): %v", r.k1, r.k2, err)
+		}
+	}
+
+	// range scan by score: [10, 20] — should return rows with score 15, 15 (not 5 or 25).
+	// Key1/Key2 use only the first index column ("score"), exercising encodeKeyPartial's 0xff.
+	v := func(score int64) Value { return Value{Type: TYPE_INT64, I64: score} }
+	sc := &Scanner{
+		Cmp1: CMP_GE, Cmp2: CMP_LE,
+		Key1: Record{Cols: []string{"score"}, Vals: []Value{v(10)}},
+		Key2: Record{Cols: []string{"score"}, Vals: []Value{v(20)}},
+	}
+	if err := db.Scan("items", sc); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	var got []int64
+	for ; sc.Valid(); sc.Next() {
+		var rec Record
+		sc.Deref(&rec)
+		got = append(got, rec.Get("k1").I64)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 rows in [10,20], got %v", got)
+	}
+
+	// update row (k1=2, k2=10): change score 15→30, moving it out of the range.
+	upd := (&Record{}).AddInt64("k1", 2).AddInt64("k2", 10).AddInt64("score", 30)
+	if _, err := db.Update("items", *upd); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	sc2 := &Scanner{
+		Cmp1: CMP_GE, Cmp2: CMP_LE,
+		Key1: Record{Cols: []string{"score"}, Vals: []Value{v(10)}},
+		Key2: Record{Cols: []string{"score"}, Vals: []Value{v(20)}},
+	}
+	if err := db.Scan("items", sc2); err != nil {
+		t.Fatalf("Scan after update: %v", err)
+	}
+	var got2 []int64
+	for ; sc2.Valid(); sc2.Next() {
+		var rec Record
+		sc2.Deref(&rec)
+		got2 = append(got2, rec.Get("k1").I64)
+	}
+	if len(got2) != 1 || got2[0] != 3 {
+		t.Fatalf("after update expected only k1=3 in range, got %v", got2)
 	}
 }
 

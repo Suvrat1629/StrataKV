@@ -374,13 +374,13 @@ func (db *KV) Set(key, val []byte) error {
 	return updateOrRevert(db, meta)
 }
 
-func (db *KV) Update(key []byte, val []byte, mode int) (bool, error) {
+func (db *KV) Update(req *UpdateReq) (bool, error) {
 	meta := saveMeta(db)
-	req := &UpdateReq{tree: &db.tree, Key: key, Val: val, Mode: mode}
+	req.tree = &db.tree
 	if !db.tree.Update(req) {
-		return false, nil // mode condition not met (no-op)
+		return false, nil
 	}
-	return req.Added, updateOrRevert(db, meta)
+	return req.Updated, updateOrRevert(db, meta)
 }
 
 func (db *KV) Del(key []byte) (bool, error) {

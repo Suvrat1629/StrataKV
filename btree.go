@@ -486,7 +486,9 @@ const (
 type UpdateReq struct {
 	tree *BTree
 	// out
-	Added bool // added a new key
+	Added   bool   // added a new key
+	Updated bool   // added a new key or an existing key was changed
+	Old     []byte // value before the update (nil if Added is true)
 	// in
 	Key  []byte
 	Val  []byte
@@ -505,6 +507,7 @@ func (tree *BTree) Update(req *UpdateReq) bool {
 		nodeAppendKV(root, 1, 0, req.Key, req.Val)
 		tree.root = tree.new(root)
 		req.Added = true
+		req.Updated = true
 		return true
 	}
 
@@ -539,6 +542,8 @@ func treeInsertMode(tree *BTree, node BNode, req *UpdateReq) BNode {
 			if req.Mode == MODE_INSERT_ONLY {
 				return BNode{}
 			}
+			req.Old = append([]byte{}, node.getVal(idx)...)
+			req.Updated = true
 			leafUpdate(new, node, idx, req.Key, req.Val)
 		} else {
 			if req.Mode == MODE_UPDATE_ONLY {
@@ -546,6 +551,7 @@ func treeInsertMode(tree *BTree, node BNode, req *UpdateReq) BNode {
 			}
 			leafInsert(new, node, idx+1, req.Key, req.Val)
 			req.Added = true
+			req.Updated = true
 		}
 	case BNODE_NODE:
 		kptr := node.getPtr(idx)
