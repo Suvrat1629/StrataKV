@@ -40,6 +40,11 @@ type DB struct {
 	kv   KV
 }
 
+type DBTX struct {
+	kv KVTX
+	db *DB
+}
+
 // Scanner holds the state for an active range scan.
 // Cmp1 is the start-bound comparison, Cmp2 is the end-bound comparison.
 // For ascending scans Cmp1 > 0 and Cmp2 < 0; for descending, reversed.
@@ -49,7 +54,7 @@ type Scanner struct {
 	Key1 Record
 	Key2 Record
 	// internal
-	db     *DB
+	tx     *KVTX
 	tdef   *TableDef
 	index  int // which index is being scanned (0 = primary)
 	iter   *BIter
@@ -224,9 +229,9 @@ func checkRecord(tdef *TableDef, rec Record, n int) ([]Value, error) {
 	return values, nil
 }
 
-func getTableDef(db *DB, name string) *TableDef {
+func getTableDef(tx *KVTX, name string) *TableDef {
 	rec := (&Record{}).AddStr("name", []byte(name))
-	ok, err := dbGet(db, TDEF_TABLE, rec)
+	ok, err := dbGet(tx, TDEF_TABLE, rec)
 	assert(err == nil)
 	if !ok {
 		return nil
@@ -237,14 +242,14 @@ func getTableDef(db *DB, name string) *TableDef {
 	return tdef
 }
 
-func dbGet(db *DB, tdef *TableDef, rec *Record) (bool, error) {
+func dbGet(tx *KVTX, tdef *TableDef, rec *Record) (bool, error) {
 	npk := len(tdef.Indexes[0])
 	values, err := checkRecord(tdef, *rec, npk)
 	if err != nil {
 		return false, err
 	}
 	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
-	val, ok := db.kv.Get(key)
+	val, ok := tx.Get(key)
 	if !ok {
 		return false, nil
 	}
@@ -257,7 +262,7 @@ func dbGet(db *DB, tdef *TableDef, rec *Record) (bool, error) {
 	return true, nil
 }
 
-func dbUpdate(db *DB, tdef *TableDef, rec Record, mode int) (bool, error) {
+func dbUpdate(tx *KVTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 	npk := len(tdef.Indexes[0])
 	values, err := checkRecord(tdef, rec, len(tdef.Cols))
 	if err != nil {
@@ -267,9 +272,7 @@ func dbUpdate(db *DB, tdef *TableDef, rec Record, mode int) (bool, error) {
 	val := encodeValues(nil, values[npk:])
 
 	req := &UpdateReq{Key: key, Val: val, Mode: mode}
-	if _, err = db.kv.Update(req); err != nil {
-		return false, err
-	}
+	tx.Update(req)
 
 	if req.Updated && !req.Added && len(tdef.Indexes) > 1 {
 		oldVals := make([]Value, len(tdef.Cols)-npk)
@@ -280,12 +283,12 @@ func dbUpdate(db *DB, tdef *TableDef, rec Record, mode int) (bool, error) {
 		oldFull := make([]Value, len(tdef.Cols))
 		copy(oldFull[:npk], values[:npk]) // PK unchanged
 		copy(oldFull[npk:], oldVals)
-		if err := deleteIndexKeys(db, tdef, oldFull); err != nil {
+		if err := deleteIndexKeys(tx, tdef, oldFull); err != nil {
 			return false, err
 		}
 	}
 	if req.Updated && len(tdef.Indexes) > 1 {
-		if err := addIndexKeys(db, tdef, values); err != nil {
+		if err := addIndexKeys(tx, tdef, values); err != nil {
 			return false, err
 		}
 	}
@@ -338,36 +341,58 @@ func indexKey(tdef *TableDef, index int, vals []Value) []byte {
 	return encodeKey(nil, tdef.Prefixes[index], combined)
 }
 
-func addIndexKeys(db *DB, tdef *TableDef, vals []Value) error {
+func addIndexKeys(tx *KVTX, tdef *TableDef, vals []Value) error {
 	for i := 1; i < len(tdef.Indexes); i++ {
 		req := &UpdateReq{Key: indexKey(tdef, i, vals), Val: nil, Mode: MODE_UPSERT}
-		if _, err := db.kv.Update(req); err != nil {
-			return err
-		}
+		tx.Update(req)
 	}
 	return nil
 }
 
-func deleteIndexKeys(db *DB, tdef *TableDef, vals []Value) error {
+func deleteIndexKeys(tx *KVTX, tdef *TableDef, vals []Value) error {
 	for i := 1; i < len(tdef.Indexes); i++ {
-		deleted, err := db.kv.Del(indexKey(tdef, i, vals))
-		if err != nil {
-			return err
-		}
+		req := &DeleteReq{Key: indexKey(tdef, i, vals)}
+		deleted := tx.Del(req)
 		assert(deleted)
 	}
 	return nil
 }
 
-func (db *DB) execUpdate(table string, rec Record, mode int) (bool, error) {
-	tdef := getTableDef(db, table)
-	if tdef == nil {
-		return false, fmt.Errorf("table not found: %s", table)
+func dbDelete(tx *KVTX, tdef *TableDef, rec Record) (bool, error) {
+	npk := len(tdef.Indexes[0])
+	values, err := checkRecord(tdef, rec, npk)
+	if err != nil {
+		return false, err
 	}
-	return dbUpdate(db, tdef, rec, mode)
+
+	var fullVals []Value
+	if len(tdef.Indexes) > 1 {
+		fullRec := Record{Cols: rec.Cols, Vals: append([]Value{}, rec.Vals...)}
+		ok, err := dbGet(tx, tdef, &fullRec)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+		fullVals = fullRec.Vals
+	}
+
+	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
+	req := &DeleteReq{Key: key}
+	if !tx.Del(req) {
+		return false, nil
+	}
+
+	if len(tdef.Indexes) > 1 {
+		if err := deleteIndexKeys(tx, tdef, fullVals); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
-func dbScan(db *DB, tdef *TableDef, req *Scanner) error {
+func dbScan(tx *KVTX, tdef *TableDef, req *Scanner) error {
 	// Cmp1 and Cmp2 must have opposite signs: one side opens the range, the
 	// other closes it. Ascending: Cmp1 > 0 (GE/GT), Cmp2 < 0 (LE/LT).
 	// Descending: Cmp1 < 0 (LE/LT), Cmp2 > 0 (GE/GT).
@@ -387,7 +412,7 @@ func dbScan(db *DB, tdef *TableDef, req *Scanner) error {
 		return fmt.Errorf("no index covers query columns: %v", req.Key1.Cols)
 	}
 
-	req.db = db
+	req.tx = tx
 	req.tdef = tdef
 
 	vals1 := indexRecord(tdef, req.index, req.Key1)
@@ -395,103 +420,150 @@ func dbScan(db *DB, tdef *TableDef, req *Scanner) error {
 
 	keyStart := encodeKeyPartial(nil, tdef.Prefixes[req.index], vals1, req.Cmp1)
 	req.keyEnd = encodeKeyPartial(nil, tdef.Prefixes[req.index], vals2, req.Cmp2)
-	req.iter = db.kv.tree.Seek(keyStart, req.Cmp1)
+	req.iter = tx.Seek(keyStart, req.Cmp1)
 	return nil
 }
 
-// --- Public API ---
+// --- Transaction lifecycle ---
 
-func (db *DB) Get(table string, rec *Record) (bool, error) {
-	tdef := getTableDef(db, table)
+func (db *DB) Begin(tx *DBTX) {
+	tx.db = db
+	db.kv.Begin(&tx.kv)
+}
+
+func (db *DB) Commit(tx *DBTX) error {
+	return db.kv.Commit(&tx.kv)
+}
+
+func (db *DB) Abort(tx *DBTX) {
+	db.kv.Abort(&tx.kv)
+}
+
+// --- DBTX operations ---
+
+func (tx *DBTX) Get(table string, rec *Record) (bool, error) {
+	tdef := getTableDef(&tx.kv, table)
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}
-	return dbGet(db, tdef, rec)
+	return dbGet(&tx.kv, tdef, rec)
 }
 
-func (db *DB) Upsert(table string, rec Record) (bool, error) {
-	return db.execUpdate(table, rec, MODE_UPSERT)
-}
-
-func (db *DB) Insert(table string, rec Record) (bool, error) {
-	added, err := db.execUpdate(table, rec, MODE_INSERT_ONLY)
-	if err == nil && !added {
-		err = fmt.Errorf("insert: key already exists in table %s", table)
-	}
-	return added, err
-}
-
-func (db *DB) Update(table string, rec Record) (bool, error) {
-	return db.execUpdate(table, rec, MODE_UPDATE_ONLY)
-}
-
-func (db *DB) Delete(table string, rec Record) (bool, error) {
-	tdef := getTableDef(db, table)
+func (tx *DBTX) Set(table string, rec Record, mode int) (bool, error) {
+	tdef := getTableDef(&tx.kv, table)
 	if tdef == nil {
 		return false, fmt.Errorf("table not found: %s", table)
 	}
-	return dbDelete(db, tdef, rec)
+	return dbUpdate(&tx.kv, tdef, rec, mode)
 }
 
-func dbDelete(db *DB, tdef *TableDef, rec Record) (bool, error) {
-	npk := len(tdef.Indexes[0])
-	values, err := checkRecord(tdef, rec, npk)
-	if err != nil {
-		return false, err
+func (tx *DBTX) Delete(table string, rec Record) (bool, error) {
+	tdef := getTableDef(&tx.kv, table)
+	if tdef == nil {
+		return false, fmt.Errorf("table not found: %s", table)
 	}
-
-	var fullVals []Value
-	if len(tdef.Indexes) > 1 {
-		fullRec := Record{Cols: rec.Cols, Vals: append([]Value{}, rec.Vals...)}
-		ok, err := dbGet(db, tdef, &fullRec)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			return false, nil
-		}
-		fullVals = fullRec.Vals // in tdef.Cols order
-	}
-
-	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
-	deleted, err := db.kv.Del(key)
-	if err != nil || !deleted {
-		return deleted, err
-	}
-
-	if len(tdef.Indexes) > 1 {
-		if err := deleteIndexKeys(db, tdef, fullVals); err != nil {
-			return false, err
-		}
-	}
-	return true, nil
+	return dbDelete(&tx.kv, tdef, rec)
 }
 
-func (db *DB) Scan(table string, req *Scanner) error {
-	tdef := getTableDef(db, table)
+func (tx *DBTX) Scan(table string, req *Scanner) error {
+	tdef := getTableDef(&tx.kv, table)
 	if tdef == nil {
 		return fmt.Errorf("table not found: %s", table)
 	}
-	return dbScan(db, tdef, req)
+	return dbScan(&tx.kv, tdef, req)
 }
+
+// --- Public API (auto-transaction wrappers) ---
+
+func (db *DB) Get(table string, rec *Record) (bool, error) {
+	var tx DBTX
+	db.Begin(&tx)
+	defer db.Abort(&tx)
+	return tx.Get(table, rec)
+}
+
+func (db *DB) Upsert(table string, rec Record) (bool, error) {
+	var tx DBTX
+	db.Begin(&tx)
+	ok, err := tx.Set(table, rec, MODE_UPSERT)
+	if err != nil {
+		db.Abort(&tx)
+		return false, err
+	}
+	return ok, db.Commit(&tx)
+}
+
+func (db *DB) Insert(table string, rec Record) (bool, error) {
+	var tx DBTX
+	db.Begin(&tx)
+	ok, err := tx.Set(table, rec, MODE_INSERT_ONLY)
+	if err != nil || !ok {
+		db.Abort(&tx)
+		if err != nil {
+			return false, err
+		}
+		return false, fmt.Errorf("insert: key already exists in table %s", table)
+	}
+	return true, db.Commit(&tx)
+}
+
+func (db *DB) Update(table string, rec Record) (bool, error) {
+	var tx DBTX
+	db.Begin(&tx)
+	ok, err := tx.Set(table, rec, MODE_UPDATE_ONLY)
+	if err != nil || !ok {
+		db.Abort(&tx)
+		return false, err
+	}
+	return true, db.Commit(&tx)
+}
+
+func (db *DB) Delete(table string, rec Record) (bool, error) {
+	var tx DBTX
+	db.Begin(&tx)
+	ok, err := tx.Delete(table, rec)
+	if err != nil || !ok {
+		db.Abort(&tx)
+		return false, err
+	}
+	return true, db.Commit(&tx)
+}
+
+func (db *DB) Scan(table string, req *Scanner) error {
+	// heap-allocate so the KVTX outlives this function (Scanner holds req.tx)
+	tx := new(KVTX)
+	db.kv.Begin(tx)
+	tdef := getTableDef(tx, table)
+	if tdef == nil {
+		db.kv.Abort(tx)
+		return fmt.Errorf("table not found: %s", table)
+	}
+	return dbScan(tx, tdef, req)
+}
+
+// --- Schema management ---
 
 func (db *DB) TableNew(tdef *TableDef) error {
 	if err := tableDefCheck(tdef); err != nil {
 		return err
 	}
 
+	var tx DBTX
+	db.Begin(&tx)
+
 	// reject duplicate table names
 	table := (&Record{}).AddStr("name", []byte(tdef.Name))
-	ok, err := dbGet(db, TDEF_TABLE, table)
+	ok, err := dbGet(&tx.kv, TDEF_TABLE, table)
 	assert(err == nil)
 	if ok {
+		db.Abort(&tx)
 		return fmt.Errorf("table exists: %s", tdef.Name)
 	}
 
 	// allocate one prefix per index from the @meta counter
 	nextPrefix := uint32(TABLE_PREFIX_MIN)
 	meta := (&Record{}).AddStr("key", []byte("next_prefix"))
-	ok, err = dbGet(db, TDEF_META, meta)
+	ok, err = dbGet(&tx.kv, TDEF_META, meta)
 	assert(err == nil)
 	if ok {
 		nextPrefix = binary.LittleEndian.Uint32(meta.Get("val").Str)
@@ -508,7 +580,8 @@ func (db *DB) TableNew(tdef *TableDef) error {
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], nextPrefix+uint32(len(tdef.Indexes)))
 	meta.Get("val").Str = buf[:]
-	if _, err := dbUpdate(db, TDEF_META, *meta, MODE_UPSERT); err != nil {
+	if _, err := dbUpdate(&tx.kv, TDEF_META, *meta, MODE_UPSERT); err != nil {
+		db.Abort(&tx)
 		return err
 	}
 
@@ -516,11 +589,12 @@ func (db *DB) TableNew(tdef *TableDef) error {
 	val, err := json.Marshal(tdef)
 	assert(err == nil)
 	table.AddStr("def", val)
-	if _, err := dbUpdate(db, TDEF_TABLE, *table, MODE_INSERT_ONLY); err != nil {
+	if _, err := dbUpdate(&tx.kv, TDEF_TABLE, *table, MODE_INSERT_ONLY); err != nil {
+		db.Abort(&tx)
 		return err
 	}
 
-	return nil
+	return db.Commit(&tx)
 }
 
 func tableDefCheck(tdef *TableDef) error {
@@ -565,6 +639,13 @@ func tableDefCheck(tdef *TableDef) error {
 }
 
 // --- Scanner ---
+
+func (sc *Scanner) Close() {
+	if sc.tx != nil {
+		sc.tx.db.Abort(sc.tx)
+		sc.tx = nil
+	}
+}
 
 func (sc *Scanner) Valid() bool {
 	if !sc.iter.Valid() {
@@ -639,7 +720,7 @@ func (sc *Scanner) Deref(rec *Record) {
 		pkRec.Cols = append(pkRec.Cols, col)
 		pkRec.Vals = append(pkRec.Vals, valMap[col])
 	}
-	ok, err := dbGet(sc.db, tdef, &pkRec)
+	ok, err := dbGet(sc.tx, tdef, &pkRec)
 	assert(err == nil && ok)
 	*rec = pkRec
 }

@@ -47,7 +47,7 @@ func (c *C) add(key, val string) {
 
 func (c *C) del(key string) bool {
 	delete(c.ref, key)
-	return c.tree.Delete([]byte(key))
+	return c.tree.Delete(&DeleteReq{Key: []byte(key)})
 }
 
 func (c *C) get(key string) (string, bool) {

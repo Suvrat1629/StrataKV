@@ -344,6 +344,7 @@ func TestSecondaryIndex(t *testing.T) {
 		if err := db.Scan("users", sc); err != nil {
 			t.Fatalf("Scan(%q): %v", name, err)
 		}
+		defer sc.Close()
 		var recs []Record
 		for ; sc.Valid(); sc.Next() {
 			var rec Record
@@ -436,6 +437,7 @@ func TestCompositeSecondaryIndex(t *testing.T) {
 	if err := db.Scan("items", sc); err != nil {
 		t.Fatalf("Scan: %v", err)
 	}
+	defer sc.Close()
 	var got []int64
 	for ; sc.Valid(); sc.Next() {
 		var rec Record
@@ -459,6 +461,7 @@ func TestCompositeSecondaryIndex(t *testing.T) {
 	if err := db.Scan("items", sc2); err != nil {
 		t.Fatalf("Scan after update: %v", err)
 	}
+	defer sc2.Close()
 	var got2 []int64
 	for ; sc2.Valid(); sc2.Next() {
 		var rec Record
@@ -467,6 +470,79 @@ func TestCompositeSecondaryIndex(t *testing.T) {
 	}
 	if len(got2) != 1 || got2[0] != 3 {
 		t.Fatalf("after update expected only k1=3 in range, got %v", got2)
+	}
+}
+
+// TestTransactionAbort confirms that aborting a DBTX rolls back all pending
+// writes — including secondary index entries — leaving the DB in its pre-tx state.
+func TestTransactionAbort(t *testing.T) {
+	path := t.TempDir() + "/t.db"
+	db := &DB{Path: path}
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tdef := &TableDef{
+		Name:    "users",
+		Cols:    []string{"id", "name"},
+		Types:   []uint32{TYPE_INT64, TYPE_BYTES},
+		Indexes: [][]string{{"id"}, {"name"}},
+	}
+	if err := db.TableNew(tdef); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := (&Record{}).AddInt64("id", 1).AddStr("name", []byte("alice"))
+	if _, err := db.Insert("users", *rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// begin a tx, update the indexed field, then abort
+	var tx DBTX
+	db.Begin(&tx)
+	upd := (&Record{}).AddInt64("id", 1).AddStr("name", []byte("bob"))
+	if _, err := tx.Set("users", *upd, MODE_UPDATE_ONLY); err != nil {
+		db.Abort(&tx)
+		t.Fatal(err)
+	}
+	db.Abort(&tx)
+
+	// row must still show alice
+	got := (&Record{}).AddInt64("id", 1)
+	ok, err := db.Get("users", got)
+	if err != nil || !ok {
+		t.Fatalf("Get after abort: ok=%v err=%v", ok, err)
+	}
+	if string(got.Get("name").Str) != "alice" {
+		t.Fatalf("after abort: got name=%q, want alice", got.Get("name").Str)
+	}
+
+	scanByName := func(name string) int {
+		v := Value{Type: TYPE_BYTES, Str: []byte(name)}
+		sc := &Scanner{
+			Cmp1: CMP_GE, Cmp2: CMP_LE,
+			Key1: Record{Cols: []string{"name"}, Vals: []Value{v}},
+			Key2: Record{Cols: []string{"name"}, Vals: []Value{v}},
+		}
+		if err := db.Scan("users", sc); err != nil {
+			t.Fatalf("Scan(%q): %v", name, err)
+		}
+		defer sc.Close()
+		n := 0
+		for ; sc.Valid(); sc.Next() {
+			n++
+		}
+		return n
+	}
+
+	// secondary index for alice must still be present
+	if n := scanByName("alice"); n != 1 {
+		t.Fatalf("secondary index 'alice' after abort: got %d rows, want 1", n)
+	}
+	// secondary index for bob must not exist
+	if n := scanByName("bob"); n != 0 {
+		t.Fatalf("secondary index 'bob' present after abort: got %d rows, want 0", n)
 	}
 }
 

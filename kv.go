@@ -28,6 +28,11 @@ type KV struct {
 	failed bool
 }
 
+type KVTX struct {
+	db   *KV
+	meta []byte // for rollback
+}
+
 type FreeList struct {
 	// callbacks for managing on-disk pages
 	get      func(uint64) []byte // read a page
@@ -376,16 +381,17 @@ func (db *KV) Set(key, val []byte) error {
 
 func (db *KV) Update(req *UpdateReq) (bool, error) {
 	meta := saveMeta(db)
-	req.tree = &db.tree
 	if !db.tree.Update(req) {
 		return false, nil
 	}
-	return req.Updated, updateOrRevert(db, meta)
+	err := updateOrRevert(db, meta)
+	return req.Updated, err
 }
 
 func (db *KV) Del(key []byte) (bool, error) {
 	meta := saveMeta(db)
-	deleted := db.tree.Delete(key)
+	req := &DeleteReq{Key: key}
+	deleted := db.tree.Delete(req)
 	return deleted, updateOrRevert(db, meta)
 }
 
@@ -414,4 +420,37 @@ func (node LNode) getPtr(idx int) uint64 {
 func (node LNode) setPtr(idx int, ptr uint64) {
 	pos := FREE_LIST_HEADER + 8*idx
 	binary.LittleEndian.PutUint64(node[pos:], ptr)
+}
+
+// --- Transaction API ---
+
+func (kv *KV) Begin(tx *KVTX) {
+	tx.db = kv
+	tx.meta = saveMeta(tx.db)
+}
+
+func (kv *KV) Commit(tx *KVTX) error {
+	return updateOrRevert(tx.db, tx.meta)
+}
+
+func (kv *KV) Abort(tx *KVTX) {
+	loadMeta(tx.db, tx.meta)
+	tx.db.page.nappend = 0
+	tx.db.page.updates = map[uint64][]byte{}
+}
+
+func (tx *KVTX) Seek(key []byte, cmp int) *BIter {
+	return tx.db.tree.Seek(key, cmp)
+}
+
+func (tx *KVTX) Update(req *UpdateReq) bool {
+	return tx.db.tree.Update(req)
+}
+
+func (tx *KVTX) Del(req *DeleteReq) bool {
+	return tx.db.tree.Delete(req)
+}
+
+func (tx *KVTX) Get(key []byte) ([]byte, bool) {
+	return tx.db.tree.Get(key)
 }

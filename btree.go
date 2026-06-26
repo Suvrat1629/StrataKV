@@ -351,27 +351,28 @@ func nodeInsert(tree *BTree, new BNode, node BNode, idx uint16, key []byte, val 
 	nodeReplaceKidN(tree, new, node, idx, split[:nsplit]...)
 }
 
-func treeDelete(tree *BTree, node BNode, key []byte) BNode {
-	idx := nodeLookupLE(node, key)
+func treeDelete(tree *BTree, node BNode, req *DeleteReq) BNode {
+	idx := nodeLookupLE(node, req.Key)
 	switch node.btype() {
 	case BNODE_LEAF:
-		if !bytes.Equal(key, node.getKey(idx)) {
+		if !bytes.Equal(req.Key, node.getKey(idx)) {
 			return BNode{} // not found
 		}
+		req.Old = append([]byte{}, node.getVal(idx)...)
 		new := BNode(make([]byte, BTREE_PAGE_SIZE))
 		leafDelete(new, node, idx)
 		return new
 	case BNODE_NODE:
-		return nodeDelete(tree, node, idx, key)
+		return nodeDelete(tree, node, idx, req)
 	default:
 		panic("bad node!")
 	}
 }
 
-func nodeDelete(tree *BTree, node BNode, idx uint16, key []byte) BNode {
+func nodeDelete(tree *BTree, node BNode, idx uint16, req *DeleteReq) BNode {
 	// recurse into the kid
 	kptr := node.getPtr(idx)
-	updated := treeDelete(tree, tree.get(kptr), key)
+	updated := treeDelete(tree, tree.get(kptr), req)
 	if len(updated) == 0 {
 		return BNode{}
 	}
@@ -454,14 +455,14 @@ func (tree *BTree) Insert(key []byte, val []byte) {
 	}
 }
 
-func (tree *BTree) Delete(key []byte) bool {
-	assert(len(key) != 0)
-	assert(len(key) <= BTREE_MAX_KEY_SIZE)
+func (tree *BTree) Delete(req *DeleteReq) bool {
+	assert(len(req.Key) != 0)
+	assert(len(req.Key) <= BTREE_MAX_KEY_SIZE)
 	if tree.root == 0 {
 		return false
 	}
 
-	updated := treeDelete(tree, tree.get(tree.root), key)
+	updated := treeDelete(tree, tree.get(tree.root), req)
 	if len(updated) == 0 {
 		return false
 	}
@@ -493,6 +494,14 @@ type UpdateReq struct {
 	Key  []byte
 	Val  []byte
 	Mode int
+}
+
+type DeleteReq struct {
+	tree *BTree
+	// in
+	Key []byte
+	// out
+	Old []byte // value before deletion (for index cleanup)
 }
 
 func (tree *BTree) Update(req *UpdateReq) bool {
