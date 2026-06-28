@@ -2,6 +2,114 @@ package stratakv
 
 import "bytes"
 
+// CombinedIter merges KVTX.pending (top) and KVTX.snapshot (bot).
+// pending takes priority on equal keys; FLAG_DELETED entries are skipped.
+// dir must be +1 for ascending scans (caller advances with Next) or -1 for descending (Prev).
+type CombinedIter struct {
+	top *BIter
+	bot *BIter
+	dir int
+}
+
+func (ci *CombinedIter) topKey() []byte {
+	if ci.top.Valid() {
+		k, _ := ci.top.Deref()
+		return k
+	}
+	return nil
+}
+
+func (ci *CombinedIter) botKey() []byte {
+	if ci.bot.Valid() {
+		k, _ := ci.bot.Deref()
+		return k
+	}
+	return nil
+}
+
+// topWins returns true if top's current key should take precedence.
+// Ties always go to top (pending overrides snapshot).
+func (ci *CombinedIter) topWins() bool {
+	tk, bk := ci.topKey(), ci.botKey()
+	if tk == nil {
+		return false
+	}
+	if bk == nil {
+		return true
+	}
+	c := bytes.Compare(tk, bk)
+	return (ci.dir > 0 && c <= 0) || (ci.dir < 0 && c >= 0)
+}
+
+func (ci *CombinedIter) advanceTop() {
+	if ci.dir > 0 {
+		ci.top.Next()
+	} else {
+		ci.top.Prev()
+	}
+}
+
+func (ci *CombinedIter) advanceBot() {
+	if ci.dir > 0 {
+		ci.bot.Next()
+	} else {
+		ci.bot.Prev()
+	}
+}
+
+// skipDeleted advances past any FLAG_DELETED entries at the current merged position.
+func (ci *CombinedIter) skipDeleted() {
+	for ci.topWins() {
+		_, tv := ci.top.Deref()
+		if tv[0] != FLAG_DELETED {
+			return
+		}
+		tk, bk := ci.topKey(), ci.botKey()
+		ci.advanceTop()
+		if bk != nil && bytes.Equal(tk, bk) {
+			ci.advanceBot()
+		}
+	}
+}
+
+func (ci *CombinedIter) Valid() bool {
+	return ci.top.Valid() || ci.bot.Valid()
+}
+
+func (ci *CombinedIter) Deref() ([]byte, []byte) {
+	if ci.topWins() {
+		k, v := ci.top.Deref()
+		return k, v[1:] // strip FLAG_UPDATED prefix
+	}
+	return ci.bot.Deref()
+}
+
+func (ci *CombinedIter) Next() {
+	tk, bk := ci.topKey(), ci.botKey()
+	if ci.topWins() {
+		ci.top.Next()
+		if bk != nil && bytes.Equal(tk, bk) {
+			ci.bot.Next()
+		}
+	} else {
+		ci.bot.Next()
+	}
+	ci.skipDeleted()
+}
+
+func (ci *CombinedIter) Prev() {
+	tk, bk := ci.topKey(), ci.botKey()
+	if ci.topWins() {
+		ci.top.Prev()
+		if bk != nil && bytes.Equal(tk, bk) {
+			ci.bot.Prev()
+		}
+	} else {
+		ci.bot.Prev()
+	}
+	ci.skipDeleted()
+}
+
 // CMP constants for range scans
 const (
 	CMP_GE = +3 // >=

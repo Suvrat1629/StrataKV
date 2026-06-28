@@ -57,7 +57,7 @@ type Scanner struct {
 	tx     *KVTX
 	tdef   *TableDef
 	index  int // which index is being scanned (0 = primary)
-	iter   *BIter
+	iter   *CombinedIter
 	keyEnd []byte // encoded end key for bound checks
 }
 

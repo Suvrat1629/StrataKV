@@ -546,6 +546,77 @@ func TestTransactionAbort(t *testing.T) {
 	}
 }
 
+// TestKVTXReadYourWrites verifies that within a single KVTX:
+//   - Gets see prior writes in the same TX (pending overrides snapshot)
+//   - Range scans (CombinedIter) merge pending and snapshot correctly,
+//     including skipping FLAG_DELETED entries.
+func TestKVTXReadYourWrites(t *testing.T) {
+	db := kvOpen(t, t.TempDir()+"/test.db")
+	defer db.Close()
+
+	// Seed some keys into the committed DB.
+	for _, pair := range [][2]string{{"a", "v-a"}, {"c", "v-c"}, {"e", "v-e"}} {
+		if err := db.Set([]byte(pair[0]), []byte(pair[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Open a TX: update "a", delete "c", insert "b" and "d".
+	var tx KVTX
+	db.Begin(&tx)
+
+	req := &UpdateReq{Key: []byte("a"), Val: []byte("new-a"), Mode: MODE_UPDATE_ONLY}
+	if !tx.Update(req) {
+		t.Fatal("Update(a) returned false")
+	}
+	delReq := &DeleteReq{Key: []byte("c")}
+	if !tx.Del(delReq) {
+		t.Fatal("Del(c) returned false")
+	}
+	tx.Update(&UpdateReq{Key: []byte("b"), Val: []byte("v-b"), Mode: MODE_UPSERT})
+	tx.Update(&UpdateReq{Key: []byte("d"), Val: []byte("v-d"), Mode: MODE_UPSERT})
+
+	// Point reads must see pending state.
+	if v, ok := tx.Get([]byte("a")); !ok || string(v) != "new-a" {
+		t.Errorf("Get(a): got %q ok=%v, want new-a", v, ok)
+	}
+	if _, ok := tx.Get([]byte("c")); ok {
+		t.Error("Get(c) should miss after Del")
+	}
+	if v, ok := tx.Get([]byte("b")); !ok || string(v) != "v-b" {
+		t.Errorf("Get(b): got %q ok=%v, want v-b", v, ok)
+	}
+
+	// Range scan via CombinedIter: ascending from "a" to "e".
+	iter := tx.Seek([]byte("a"), CMP_GE)
+	var keys []string
+	for ; iter.Valid(); iter.Next() {
+		k, _ := iter.Deref()
+		keys = append(keys, string(k))
+	}
+	// Expected: a (pending updated), b (pending new), d (pending new), e (snapshot only)
+	// c is deleted in pending — must be absent.
+	want := []string{"a", "b", "d", "e"}
+	if len(keys) != len(want) {
+		t.Fatalf("scan keys = %v, want %v", keys, want)
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Errorf("scan[%d] = %q, want %q", i, keys[i], want[i])
+		}
+	}
+
+	// Commit and verify the DB reflects all changes.
+	if err := db.Commit(&tx); err != nil {
+		t.Fatal(err)
+	}
+	check := map[string]string{"a": "new-a", "b": "v-b", "d": "v-d", "e": "v-e"}
+	kvCheck(t, db, check)
+	if _, ok := db.Get([]byte("c")); ok {
+		t.Error("c should be deleted after commit")
+	}
+}
+
 // TestKVFuzzRefMap runs 500 random Set/Del/Get ops across a key space,
 // comparing every result against a reference map, with periodic reopens.
 func TestKVFuzzRefMap(t *testing.T) {

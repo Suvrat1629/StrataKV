@@ -9,7 +9,9 @@ import (
 	"syscall"
 )
 
-const DB_SIG = "StrataKV00000006"
+// DB_SIG encodes the on-disk format version.
+// Bumped from 00000006: meta page grew 8 B (version field); freelist slots are now 16 B.
+const DB_SIG = "StrataKV00000007"
 
 type KV struct {
 	Path string // file name
@@ -25,12 +27,23 @@ type KV struct {
 		nappend uint64 // number of pages to be appended
 		updates map[uint64][]byte
 	}
-	failed bool
+	failed  bool
+	version uint64 // monotonic commit counter; persisted in the meta page
+	// TODO: protect with a mutex before adding concurrent goroutines.
+	ongoing []uint64
 }
 
+const (
+	FLAG_DELETED = byte(1)
+	FLAG_UPDATED = byte(2)
+)
+
 type KVTX struct {
-	db   *KV
-	meta []byte // for rollback
+	db       *KV
+	meta     []byte // for rollback
+	version  uint64 // KV.version at Begin time; used to track this reader in KV.ongoing
+	snapshot BTree  // read-only snapshot of the DB at TX start
+	pending  BTree  // in-memory tree; values are prefixed by FLAG_DELETED or FLAG_UPDATED
 }
 
 type FreeList struct {
@@ -44,6 +57,8 @@ type FreeList struct {
 	tailSeq  uint64
 	// in-mem states
 	maxSeq uint64 // saved `tailSeq` to prevent consuming newly added items
+	maxVer uint64 // oldest ongoing reader version; pages freed at > maxVer are off-limits
+	curVer uint64 // version being committed; stamped on every freed page
 }
 
 func seq2idx(seq uint64) int {
@@ -59,7 +74,11 @@ func flPop(fl *FreeList) (ptr, head uint64) {
 		return 0, 0
 	}
 	node := LNode(fl.get(fl.headPage))
-	ptr = node.getPtr(seq2idx(fl.headSeq))
+	idx := seq2idx(fl.headSeq)
+	if node.getVersion(idx) > fl.maxVer {
+		return 0, 0 // page still visible to some ongoing reader
+	}
+	ptr = node.getPtr(idx)
 	fl.headSeq++
 	if seq2idx(fl.headSeq) == 0 {
 		head, fl.headPage = fl.headPage, node.getNext()
@@ -77,7 +96,10 @@ func (fl *FreeList) PopHead() uint64 {
 }
 
 func (fl *FreeList) PushTail(ptr uint64) {
-	LNode(fl.set(fl.tailPage)).setPtr(seq2idx(fl.tailSeq), ptr)
+	idx := seq2idx(fl.tailSeq)
+	node := LNode(fl.set(fl.tailPage))
+	node.setPtr(idx, ptr)
+	node.setVersion(idx, fl.curVer)
 	fl.tailSeq++
 	if seq2idx(fl.tailSeq) == 0 {
 		next, head := flPop(fl)
@@ -87,7 +109,9 @@ func (fl *FreeList) PushTail(ptr uint64) {
 		LNode(fl.set(fl.tailPage)).setNext(next)
 		fl.tailPage = next
 		if head != 0 {
-			LNode(fl.set(fl.tailPage)).setPtr(0, head)
+			node := LNode(fl.set(fl.tailPage))
+			node.setPtr(0, head)
+			node.setVersion(0, fl.curVer)
 			fl.tailSeq++
 		}
 	}
@@ -206,10 +230,10 @@ func writePages(db *KV) error {
 
 // --- Meta page ---
 
-// | sig | root_ptr | page_used | head_page | head_seq | tail_page | tail_seq |
-// | 16B |    8B    |    8B     |    8B     |    8B    |    8B     |    8B    |
+// | sig | root_ptr | page_used | head_page | head_seq | tail_page | tail_seq | version |
+// | 16B |    8B    |    8B     |    8B     |    8B    |    8B     |    8B    |   8B    |
 func saveMeta(db *KV) []byte {
-	var data [64]byte
+	var data [72]byte
 	copy(data[:16], []byte(DB_SIG))
 	binary.LittleEndian.PutUint64(data[16:], db.tree.root)
 	binary.LittleEndian.PutUint64(data[24:], db.page.flushed)
@@ -217,6 +241,7 @@ func saveMeta(db *KV) []byte {
 	binary.LittleEndian.PutUint64(data[40:], db.free.headSeq)
 	binary.LittleEndian.PutUint64(data[48:], db.free.tailPage)
 	binary.LittleEndian.PutUint64(data[56:], db.free.tailSeq)
+	binary.LittleEndian.PutUint64(data[64:], db.version)
 	return data[:]
 }
 
@@ -227,6 +252,7 @@ func loadMeta(db *KV, data []byte) {
 	db.free.headSeq = binary.LittleEndian.Uint64(data[40:48])
 	db.free.tailPage = binary.LittleEndian.Uint64(data[48:56])
 	db.free.tailSeq = binary.LittleEndian.Uint64(data[56:64])
+	db.version = binary.LittleEndian.Uint64(data[64:72])
 }
 
 func readRoot(db *KV, fileSize int64) error {
@@ -352,6 +378,9 @@ func (db *KV) Open() error {
 	}
 
 	db.free.SetMaxSeq()
+	// No ongoing readers at open time; all previously freed pages are safe to reuse.
+	db.free.maxVer = db.version
+	db.free.curVer = db.version
 	return nil
 
 fail:
@@ -375,6 +404,7 @@ func (db *KV) Get(key []byte) ([]byte, bool) {
 
 func (db *KV) Set(key, val []byte) error {
 	meta := saveMeta(db)
+	db.prepareCommit(nil)
 	db.tree.Insert(key, val)
 	return updateOrRevert(db, meta)
 }
@@ -384,6 +414,7 @@ func (db *KV) Update(req *UpdateReq) (bool, error) {
 	if !db.tree.Update(req) {
 		return false, nil
 	}
+	db.prepareCommit(nil)
 	err := updateOrRevert(db, meta)
 	return req.Updated, err
 }
@@ -392,18 +423,20 @@ func (db *KV) Del(key []byte) (bool, error) {
 	meta := saveMeta(db)
 	req := &DeleteReq{Key: key}
 	deleted := db.tree.Delete(req)
+	if deleted {
+		db.prepareCommit(nil)
+	}
 	return deleted, updateOrRevert(db, meta)
 }
 
 // node format:
-// | next | pointers | unused |
-// |  8B  |  n*8B    |  ....  |
+// | next | pointer + version | unused |
+// |  8B  |   n*(8B + 8B)    |  ....  |
 type LNode []byte
 
 const FREE_LIST_HEADER = 8
-const FREE_LIST_CAP = (BTREE_PAGE_SIZE - FREE_LIST_HEADER) / 8
+const FREE_LIST_CAP = (BTREE_PAGE_SIZE - FREE_LIST_HEADER) / 16
 
-// getters and setters
 func (node LNode) getNext() uint64 {
 	return binary.LittleEndian.Uint64(node[0:8])
 }
@@ -413,44 +446,177 @@ func (node LNode) setNext(next uint64) {
 }
 
 func (node LNode) getPtr(idx int) uint64 {
-	pos := FREE_LIST_HEADER + 8*idx
+	pos := FREE_LIST_HEADER + 16*idx
 	return binary.LittleEndian.Uint64(node[pos:])
 }
 
 func (node LNode) setPtr(idx int, ptr uint64) {
-	pos := FREE_LIST_HEADER + 8*idx
+	pos := FREE_LIST_HEADER + 16*idx
 	binary.LittleEndian.PutUint64(node[pos:], ptr)
+}
+
+func (node LNode) getVersion(idx int) uint64 {
+	pos := FREE_LIST_HEADER + 16*idx + 8
+	return binary.LittleEndian.Uint64(node[pos:])
+}
+
+func (node LNode) setVersion(idx int, ver uint64) {
+	pos := FREE_LIST_HEADER + 16*idx + 8
+	binary.LittleEndian.PutUint64(node[pos:], ver)
+}
+
+// --- Version helpers ---
+
+// removeVersion removes the first occurrence of ver from s.
+// Returns a fresh slice to avoid mutating the backing array of kv.ongoing in place,
+// which would be a data race once concurrent goroutines share the slice header.
+func removeVersion(s []uint64, ver uint64) []uint64 {
+	for i, v := range s {
+		if v == ver {
+			out := make([]uint64, len(s)-1)
+			copy(out, s[:i])
+			copy(out[i:], s[i+1:])
+			return out
+		}
+	}
+	return s
+}
+
+// minVersion returns the minimum of s, or fallback when s is empty.
+func minVersion(s []uint64, fallback uint64) uint64 {
+	if len(s) == 0 {
+		return fallback
+	}
+	m := s[0]
+	for _, v := range s[1:] {
+		if v < m {
+			m = v
+		}
+	}
+	return m
+}
+
+// prepareCommit removes tx from ongoing (nil tx = direct KV.Set/Del call),
+// recomputes maxVer, then advances the DB version and stamps curVer.
+// Must be called before any tree operation that may free pages.
+func (kv *KV) prepareCommit(tx *KVTX) {
+	if tx != nil {
+		kv.ongoing = removeVersion(kv.ongoing, tx.version)
+	}
+	kv.free.maxVer = minVersion(kv.ongoing, kv.version)
+	kv.version++
+	kv.free.curVer = kv.version
 }
 
 // --- Transaction API ---
 
 func (kv *KV) Begin(tx *KVTX) {
 	tx.db = kv
-	tx.meta = saveMeta(tx.db)
+	tx.meta = saveMeta(kv)
+	tx.version = kv.version
+	kv.ongoing = append(kv.ongoing, tx.version)
+
+	// read-only snapshot: just the root pointer and the page-read callback
+	tx.snapshot.root = kv.tree.root
+	tx.snapshot.get = kv.pageRead
+
+	// in-memory tree for captured updates; GC reclaims nodes on TX discard
+	pages := [][]byte(nil)
+	tx.pending.get = func(ptr uint64) []byte { return pages[ptr-1] }
+	tx.pending.new = func(node []byte) uint64 {
+		pages = append(pages, node)
+		return uint64(len(pages))
+	}
+	tx.pending.del = func(uint64) {}
 }
 
+// Commit replays pending changes into the on-disk tree, then flushes.
 func (kv *KV) Commit(tx *KVTX) error {
+	kv.prepareCommit(tx) // removes tx from ongoing, bumps version + curVer, resets maxVer
+
+	iter := tx.pending.Seek([]byte{}, CMP_GT) // CMP_GT skips the guard entry
+	for iter.Valid() {
+		key, val := iter.Deref()
+		switch val[0] {
+		case FLAG_UPDATED:
+			kv.tree.Insert(key, val[1:])
+		case FLAG_DELETED:
+			kv.tree.Delete(&DeleteReq{Key: key})
+		}
+		iter.Next()
+	}
 	return updateOrRevert(tx.db, tx.meta)
 }
 
+// Abort removes the transaction from the ongoing set and updates maxVer.
+// pending is in-memory and GC'd with tx; nothing was written to kv.tree or kv.page.
 func (kv *KV) Abort(tx *KVTX) {
-	loadMeta(tx.db, tx.meta)
-	tx.db.page.nappend = 0
-	tx.db.page.updates = map[uint64][]byte{}
+	kv.ongoing = removeVersion(kv.ongoing, tx.version)
+	kv.free.maxVer = minVersion(kv.ongoing, kv.version)
 }
 
-func (tx *KVTX) Seek(key []byte, cmp int) *BIter {
-	return tx.db.tree.Seek(key, cmp)
-}
-
-func (tx *KVTX) Update(req *UpdateReq) bool {
-	return tx.db.tree.Update(req)
-}
-
-func (tx *KVTX) Del(req *DeleteReq) bool {
-	return tx.db.tree.Delete(req)
-}
-
+// Get checks pending first (honouring deleted flags), then falls back to snapshot.
 func (tx *KVTX) Get(key []byte) ([]byte, bool) {
-	return tx.db.tree.Get(key)
+	if val, ok := tx.pending.Get(key); ok {
+		if val[0] == FLAG_DELETED {
+			return nil, false
+		}
+		return val[1:], true
+	}
+	return tx.snapshot.Get(key)
+}
+
+// Update writes the change into pending after validating mode constraints.
+func (tx *KVTX) Update(req *UpdateReq) bool {
+	curVal, exists := tx.Get(req.Key)
+	switch req.Mode {
+	case MODE_UPDATE_ONLY:
+		if !exists {
+			return false
+		}
+	case MODE_INSERT_ONLY:
+		if exists {
+			return false
+		}
+	}
+	if exists {
+		req.Old = curVal
+		req.Updated = true
+		req.Added = false
+	} else {
+		req.Old = nil
+		req.Updated = true
+		req.Added = true
+	}
+	flagged := make([]byte, 1+len(req.Val))
+	flagged[0] = FLAG_UPDATED
+	copy(flagged[1:], req.Val)
+	tx.pending.Insert(req.Key, flagged)
+	return true
+}
+
+// Del marks the key deleted in pending; returns false if the key does not exist.
+func (tx *KVTX) Del(req *DeleteReq) bool {
+	curVal, exists := tx.Get(req.Key)
+	if !exists {
+		return false
+	}
+	req.Old = curVal
+	tx.pending.Insert(req.Key, []byte{FLAG_DELETED})
+	return true
+}
+
+// Seek returns a merged iterator over pending and snapshot, so a TX sees its own writes.
+func (tx *KVTX) Seek(key []byte, cmp int) *CombinedIter {
+	dir := +1
+	if cmp < 0 {
+		dir = -1
+	}
+	ci := &CombinedIter{
+		top: tx.pending.Seek(key, cmp),
+		bot: tx.snapshot.Seek(key, cmp),
+		dir: dir,
+	}
+	ci.skipDeleted()
+	return ci
 }
