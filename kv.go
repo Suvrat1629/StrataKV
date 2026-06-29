@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"sync"
 	"syscall"
 )
 
@@ -28,8 +29,8 @@ type KV struct {
 		updates map[uint64][]byte
 	}
 	failed  bool
-	version uint64 // monotonic commit counter; persisted in the meta page
-	// TODO: protect with a mutex before adding concurrent goroutines.
+	version uint64     // monotonic commit counter; persisted in the meta page
+	mutex   sync.Mutex // serializes Begin, Commit, and Abort
 	ongoing []uint64
 	history []CommittedTX // recent committed writes; used to detect conflicts
 }
@@ -205,9 +206,12 @@ func (db *KV) pageRead(ptr uint64) []byte {
 	return db.pageReadFile(ptr)
 }
 
-func (db *KV) pageReadFile(ptr uint64) []byte {
+// mmapRead reads a page from a captured chunks slice.
+// Taking chunks as a parameter lets each TX snapshot its own local copy so
+// reads are safe without the mutex even as Commit appends new chunks.
+func mmapRead(ptr uint64, chunks [][]byte) []byte {
 	start := uint64(0)
-	for _, chunk := range db.mmap.chunks {
+	for _, chunk := range chunks {
 		end := start + uint64(len(chunk))/BTREE_PAGE_SIZE
 		if ptr < end {
 			offset := BTREE_PAGE_SIZE * (ptr - start)
@@ -216,6 +220,10 @@ func (db *KV) pageReadFile(ptr uint64) []byte {
 		start = end
 	}
 	panic("bad ptr")
+}
+
+func (db *KV) pageReadFile(ptr uint64) []byte {
+	return mmapRead(ptr, db.mmap.chunks)
 }
 
 func (db *KV) pageAppend(node []byte) uint64 {
@@ -560,14 +568,20 @@ func (kv *KV) prepareCommit(tx *KVTX) {
 // --- Transaction API ---
 
 func (kv *KV) Begin(tx *KVTX) {
+	kv.mutex.Lock()
+	defer kv.mutex.Unlock()
+
 	tx.db = kv
 	tx.meta = saveMeta(kv)
 	tx.version = kv.version
 	kv.ongoing = append(kv.ongoing, tx.version)
 
-	// read-only snapshot: just the root pointer and the page-read callback
+	// read-only snapshot: root pointer plus a local copy of the chunks slice.
+	// Shallow-copying the slice header is safe because chunks is append-only;
+	// Commit may extend it but never mutates existing elements.
 	tx.snapshot.root = kv.tree.root
-	tx.snapshot.get = kv.pageRead
+	chunks := kv.mmap.chunks
+	tx.snapshot.get = func(ptr uint64) []byte { return mmapRead(ptr, chunks) }
 
 	// in-memory tree for captured updates; GC reclaims nodes on TX discard
 	pages := [][]byte(nil)
@@ -579,11 +593,22 @@ func (kv *KV) Begin(tx *KVTX) {
 	tx.pending.del = func(uint64) {}
 }
 
+// abort is the unlocked core of Abort; called directly from Commit (which
+// already holds the mutex) to avoid a deadlock on the non-reentrant mutex.
+func (kv *KV) abort(tx *KVTX) {
+	kv.ongoing = removeVersion(kv.ongoing, tx.version)
+	kv.free.maxVer = minVersion(kv.ongoing, kv.version)
+	trimHistory(kv)
+}
+
 // Commit replays pending changes into the on-disk tree, then flushes.
 // Returns an error if the transaction conflicts with a more recent commit.
 func (kv *KV) Commit(tx *KVTX) error {
+	kv.mutex.Lock()
+	defer kv.mutex.Unlock()
+
 	if detectConflicts(kv, tx) {
-		kv.Abort(tx)
+		kv.abort(tx)
 		return fmt.Errorf("serialization failure")
 	}
 	kv.prepareCommit(tx) // removes tx from ongoing, bumps version + curVer, resets maxVer
@@ -612,9 +637,9 @@ func (kv *KV) Commit(tx *KVTX) error {
 // Abort removes the transaction from the ongoing set and updates maxVer.
 // pending is in-memory and GC'd with tx; nothing was written to kv.tree or kv.page.
 func (kv *KV) Abort(tx *KVTX) {
-	kv.ongoing = removeVersion(kv.ongoing, tx.version)
-	kv.free.maxVer = minVersion(kv.ongoing, kv.version)
-	trimHistory(kv)
+	kv.mutex.Lock()
+	defer kv.mutex.Unlock()
+	kv.abort(tx)
 }
 
 // Get checks pending first (honouring deleted flags), then falls back to snapshot.
