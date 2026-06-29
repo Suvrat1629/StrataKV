@@ -296,6 +296,88 @@ func TestExecuteSecondaryIndex(t *testing.T) {
 	})
 }
 
+func TestExecutePrimaryKey(t *testing.T) {
+	t.Run("inline single-column PK", func(t *testing.T) {
+		db := openTestDB(t)
+		mustExecute(t, db, "CREATE TABLE t (id INT64 PRIMARY KEY, name BYTES)")
+		mustExecute(t, db, "INSERT INTO t VALUES (7, 'alice')")
+
+		r := mustExecute(t, db, "SELECT * FROM t WHERE id = 7")
+		if len(r.Rows) != 1 {
+			t.Fatalf("want 1 row, got %d", len(r.Rows))
+		}
+		if r.Rows[0].Get("id").I64 != 7 || string(r.Rows[0].Get("name").Str) != "alice" {
+			t.Errorf("unexpected row: %+v", r.Rows[0])
+		}
+	})
+
+	t.Run("table-level composite PK", func(t *testing.T) {
+		db := openTestDB(t)
+		// a and b form the composite PK; they must be the leading columns.
+		mustExecute(t, db, "CREATE TABLE events (a INT64, b INT64, name BYTES, PRIMARY KEY (a, b))")
+		mustExecute(t, db, "INSERT INTO events VALUES (1, 10, 'alpha')")
+		mustExecute(t, db, "INSERT INTO events VALUES (1, 20, 'beta')")
+		mustExecute(t, db, "INSERT INTO events VALUES (2, 10, 'gamma')")
+
+		// Scan by first PK column — returns all rows where a=1.
+		r := mustExecute(t, db, "SELECT * FROM events WHERE a = 1")
+		if len(r.Rows) != 2 {
+			t.Fatalf("want 2 rows for a=1, got %d", len(r.Rows))
+		}
+		// Rows come back in PK order (a=1,b=10 then a=1,b=20).
+		if r.Rows[0].Get("b").I64 != 10 || string(r.Rows[0].Get("name").Str) != "alpha" {
+			t.Errorf("row[0] unexpected: %+v", r.Rows[0])
+		}
+		if r.Rows[1].Get("b").I64 != 20 || string(r.Rows[1].Get("name").Str) != "beta" {
+			t.Errorf("row[1] unexpected: %+v", r.Rows[1])
+		}
+
+		// a=2 should return only gamma.
+		r = mustExecute(t, db, "SELECT * FROM events WHERE a = 2")
+		if len(r.Rows) != 1 || string(r.Rows[0].Get("name").Str) != "gamma" {
+			t.Fatalf("want 1 row 'gamma', got %v", r.Rows)
+		}
+	})
+
+	t.Run("no PK specified uses first-column fallback", func(t *testing.T) {
+		db := openTestDB(t)
+		mustExecute(t, db, "CREATE TABLE fallback (id INT64, val BYTES)")
+		mustExecute(t, db, "INSERT INTO fallback VALUES (42, 'hello')")
+
+		r := mustExecute(t, db, "SELECT * FROM fallback WHERE id = 42")
+		if len(r.Rows) != 1 || string(r.Rows[0].Get("val").Str) != "hello" {
+			t.Fatalf("first-column fallback failed: %v", r.Rows)
+		}
+	})
+
+	t.Run("composite PK with non-leading columns is rejected", func(t *testing.T) {
+		db := openTestDB(t)
+		// 'name' is declared first but 'id' is named as PK — invalid.
+		_, err := Execute(db, "CREATE TABLE bad (name BYTES, id INT64, PRIMARY KEY (id))")
+		if err == nil {
+			t.Fatal("expected error for non-leading PK columns, got nil")
+		}
+	})
+
+	t.Run("inline PK with INDEXED secondary on another column", func(t *testing.T) {
+		db := openTestDB(t)
+		mustExecute(t, db, "CREATE TABLE products (id INT64 PRIMARY KEY, sku BYTES INDEXED, qty INT64)")
+		mustExecute(t, db, "INSERT INTO products VALUES (1, 'ABC', 100)")
+		mustExecute(t, db, "INSERT INTO products VALUES (2, 'XYZ', 50)")
+
+		// Point lookup by PK.
+		r := mustExecute(t, db, "SELECT * FROM products WHERE id = 2")
+		if len(r.Rows) != 1 || string(r.Rows[0].Get("sku").Str) != "XYZ" {
+			t.Fatalf("pk lookup failed: %v", r.Rows)
+		}
+		// Lookup via secondary index on sku.
+		r = mustExecute(t, db, "SELECT * FROM products WHERE sku = 'ABC'")
+		if len(r.Rows) != 1 || r.Rows[0].Get("id").I64 != 1 {
+			t.Fatalf("secondary index lookup failed: %v", r.Rows)
+		}
+	})
+}
+
 func TestExecuteCreateError(t *testing.T) {
 	db := openTestDB(t)
 	mustExecute(t, db, "CREATE TABLE items (id INT64, label BYTES)")

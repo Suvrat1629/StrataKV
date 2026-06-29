@@ -313,8 +313,7 @@ func execSelect(db *DB, s *SelectStmt) (*Result, error) {
 	case info.isNone:
 		// Full table scan: empty keys cover the entire table.
 		rows, err = runScan(db, s.Table, CMP_GE, CMP_LE, Record{}, Record{})
-	case info.isPKPoint:
-		// Point lookup via db.Get — cheaper than a scanner for a single key.
+	case info.isPKPoint && len(tdef.Indexes[0]) == 1:
 		rec := buildScanKey(pkCol, info.lit1)
 		var ok bool
 		ok, err = db.Get(s.Table, &rec)
@@ -471,14 +470,34 @@ func execCreate(db *DB, s *CreateStmt) (*Result, error) {
 		tdef.Cols = append(tdef.Cols, cd.Name)
 		tdef.Types = append(tdef.Types, t)
 	}
-	// First column is always the primary key.
-	tdef.Indexes = [][]string{{s.Columns[0].Name}}
-	// Columns marked INDEXED (other than the PK) become secondary indexes.
-	for _, cd := range s.Columns[1:] {
-		if cd.Indexed {
+
+	// Determine primary key columns.
+	var pkCols []string
+	if len(s.PrimaryKey) > 0 {
+		// Validate: the engine requires PK columns to be the leading columns
+		// of the table in the exact order declared.
+		for i, pkCol := range s.PrimaryKey {
+			if i >= len(s.Columns) || s.Columns[i].Name != pkCol {
+				return nil, fmt.Errorf("CREATE TABLE: primary key column %q must be declared at position %d (PK columns must be the leading columns in order)", pkCol, i+1)
+			}
+		}
+		pkCols = s.PrimaryKey
+	} else {
+		pkCols = []string{s.Columns[0].Name}
+	}
+	tdef.Indexes = [][]string{pkCols}
+
+	// Columns marked INDEXED that are not part of the PK become secondary indexes.
+	pkSet := make(map[string]bool, len(pkCols))
+	for _, c := range pkCols {
+		pkSet[c] = true
+	}
+	for _, cd := range s.Columns {
+		if cd.Indexed && !pkSet[cd.Name] {
 			tdef.Indexes = append(tdef.Indexes, []string{cd.Name})
 		}
 	}
+
 	if err := db.TableNew(tdef); err != nil {
 		return nil, err
 	}

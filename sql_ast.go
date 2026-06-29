@@ -77,7 +77,9 @@ type DeleteStmt struct {
 }
 
 // CreateStmt represents CREATE TABLE table (col type, ...).
+// PrimaryKey holds the PK column names; empty means "first column" fallback.
 type CreateStmt struct {
-	Table   string
-	Columns []ColumnDef
+	Table      string
+	Columns    []ColumnDef
+	PrimaryKey []string
 }

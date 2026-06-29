@@ -324,19 +324,54 @@ func (p *Parser) parseCreate() (*CreateStmt, error) {
 	}
 	stmt := &CreateStmt{Table: table.Literal}
 
-	cd, err := p.parseColumnDef()
-	if err != nil {
-		return nil, err
-	}
-	stmt.Columns = append(stmt.Columns, cd)
-	for p.peek().Type == COMMA {
-		p.advance()
-		cd, err = p.parseColumnDef()
-		if err != nil {
-			return nil, err
+	for {
+		if p.peek().Type == PRIMARY {
+			// Table-level constraint: PRIMARY KEY (col, col, ...)
+			p.advance()
+			if _, err := p.expect(KEY); err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(LPAREN); err != nil {
+				return nil, err
+			}
+			pkCol, err := p.expect(IDENT)
+			if err != nil {
+				return nil, err
+			}
+			stmt.PrimaryKey = append(stmt.PrimaryKey, pkCol.Literal)
+			for p.peek().Type == COMMA {
+				p.advance()
+				pkCol, err = p.expect(IDENT)
+				if err != nil {
+					return nil, err
+				}
+				stmt.PrimaryKey = append(stmt.PrimaryKey, pkCol.Literal)
+			}
+			if _, err := p.expect(RPAREN); err != nil {
+				return nil, err
+			}
+		} else {
+			// Column definition, with optional inline PRIMARY KEY suffix.
+			cd, err := p.parseColumnDef()
+			if err != nil {
+				return nil, err
+			}
+			if p.peek().Type == PRIMARY {
+				// Inline: col TYPE PRIMARY KEY
+				p.advance() // consume PRIMARY
+				if _, err := p.expect(KEY); err != nil {
+					return nil, err
+				}
+				stmt.PrimaryKey = append(stmt.PrimaryKey, cd.Name)
+			}
+			stmt.Columns = append(stmt.Columns, cd)
 		}
-		stmt.Columns = append(stmt.Columns, cd)
+		if p.peek().Type != COMMA {
+			break
+		}
+		p.advance() // consume comma
 	}
+
 	if _, err := p.expect(RPAREN); err != nil {
 		return nil, err
 	}
