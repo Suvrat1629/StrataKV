@@ -1,7 +1,9 @@
 package stratakv
 
 import (
+	"bytes"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -197,7 +199,7 @@ func buildScanKey(col string, lit *LiteralExpr) Record {
 }
 
 // runScan opens an ascending range scan [key1, key2] and collects all rows.
-func runScan(db *DB, table string, cmp1, cmp2 int, key1, key2 Record) (*Result, error) {
+func runScan(db *DB, table string, cmp1, cmp2 int, key1, key2 Record) ([]Record, error) {
 	sc := &Scanner{Cmp1: cmp1, Cmp2: cmp2, Key1: key1, Key2: key2}
 	if err := db.Scan(table, sc); err != nil {
 		return nil, err
@@ -209,7 +211,58 @@ func runScan(db *DB, table string, cmp1, cmp2 int, key1, key2 Record) (*Result, 
 		sc.Deref(&rec)
 		rows = append(rows, rec)
 	}
-	return &Result{Rows: rows}, nil
+	return rows, nil
+}
+
+// compareValues returns -1, 0, or 1 for a < b, a == b, a > b.
+func compareValues(a, b Value) int {
+	if a.Type == TYPE_INT64 {
+		switch {
+		case a.I64 < b.I64:
+			return -1
+		case a.I64 > b.I64:
+			return 1
+		default:
+			return 0
+		}
+	}
+	return bytes.Compare(a.Str, b.Str)
+}
+
+// sortRows sorts rows in place according to the ORDER BY clauses.
+func sortRows(rows []Record, orderBy []OrderClause) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		for _, oc := range orderBy {
+			vi := rows[i].Get(oc.Column)
+			vj := rows[j].Get(oc.Column)
+			if vi == nil || vj == nil {
+				continue
+			}
+			cmp := compareValues(*vi, *vj)
+			if cmp == 0 {
+				continue
+			}
+			if oc.Desc {
+				return cmp > 0
+			}
+			return cmp < 0
+		}
+		return false
+	})
+}
+
+// projectRows trims each row to only the requested columns, in the order given.
+func projectRows(rows []Record, cols []string) []Record {
+	out := make([]Record, len(rows))
+	for i, row := range rows {
+		for _, col := range cols {
+			if v := row.Get(col); v != nil {
+				out[i].Cols = append(out[i].Cols, col)
+				out[i].Vals = append(out[i].Vals, *v)
+			}
+		}
+	}
+	return out
 }
 
 // addWhereToRecord extracts column=value pairs from a WHERE expression (must
@@ -254,28 +307,41 @@ func execSelect(db *DB, s *SelectStmt) (*Result, error) {
 		return nil, err
 	}
 
-	if info.isNone {
-		// Full table scan: empty keys encode to table prefix, covering all rows.
-		return runScan(db, s.Table, CMP_GE, CMP_LE, Record{}, Record{})
-	}
-
-	if info.isPKPoint {
-		// Point lookup via db.Get.
+	// Collect matching rows.
+	var rows []Record
+	switch {
+	case info.isNone:
+		// Full table scan: empty keys cover the entire table.
+		rows, err = runScan(db, s.Table, CMP_GE, CMP_LE, Record{}, Record{})
+	case info.isPKPoint:
+		// Point lookup via db.Get — cheaper than a scanner for a single key.
 		rec := buildScanKey(pkCol, info.lit1)
-		ok, err := db.Get(s.Table, &rec)
-		if err != nil {
-			return nil, err
+		var ok bool
+		ok, err = db.Get(s.Table, &rec)
+		if err == nil && ok {
+			rows = []Record{rec}
 		}
-		if !ok {
-			return &Result{}, nil
-		}
-		return &Result{Rows: []Record{rec}}, nil
+	default:
+		// Range scan (primary or secondary index, single or double bound).
+		key1 := buildScanKey(info.col, info.lit1)
+		key2 := buildScanKey(info.col, info.lit2)
+		rows, err = runScan(db, s.Table, info.cmp1, info.cmp2, key1, key2)
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	// Range scan (single or double bound, primary or secondary index).
-	key1 := buildScanKey(info.col, info.lit1)
-	key2 := buildScanKey(info.col, info.lit2)
-	return runScan(db, s.Table, info.cmp1, info.cmp2, key1, key2)
+	// ORDER BY — sort in memory after collection.
+	if len(s.OrderBy) > 0 {
+		sortRows(rows, s.OrderBy)
+	}
+
+	// Column projection — trim to requested columns unless SELECT *.
+	if !(len(s.Columns) == 1 && s.Columns[0] == "*") {
+		rows = projectRows(rows, s.Columns)
+	}
+
+	return &Result{Rows: rows}, nil
 }
 
 func execInsert(db *DB, s *InsertStmt) (*Result, error) {
@@ -317,30 +383,52 @@ func execInsert(db *DB, s *InsertStmt) (*Result, error) {
 	return &Result{Affected: affected}, nil
 }
 
+// setRecordCol overwrites the value for col in rec if the column already
+// exists, otherwise appends it. This lets SET assignments overlay a fetched
+// row without creating duplicate column entries.
+func setRecordCol(rec *Record, col string, val Value) {
+	for i, c := range rec.Cols {
+		if c == col {
+			rec.Vals[i] = val
+			return
+		}
+	}
+	rec.Cols = append(rec.Cols, col)
+	rec.Vals = append(rec.Vals, val)
+}
+
 func execUpdate(db *DB, s *UpdateStmt) (*Result, error) {
-	// Build the record from SET assignments first, then add PK from WHERE.
-	// The engine's checkRecord requires all columns; this works when the SET
-	// clauses plus the WHERE PK together cover every column in the table.
-	var rec Record
+	if s.Where == nil {
+		return nil, fmt.Errorf("UPDATE without WHERE is not supported")
+	}
+
+	// 1. Build a PK-only key record from the WHERE clause.
+	var key Record
+	if err := addWhereToRecord(&key, s.Where); err != nil {
+		return nil, err
+	}
+
+	// 2. Fetch the existing full row so we have every column for the write.
+	rec := key
+	ok, err := db.Get(s.Table, &rec)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return &Result{Affected: 0}, nil
+	}
+
+	// 3. Overlay only the SET columns onto the fetched row.
 	for _, asgn := range s.Set {
 		lit, ok := asgn.Value.(*LiteralExpr)
 		if !ok {
 			return nil, fmt.Errorf("UPDATE SET values must be literals")
 		}
-		v := literalToValue(lit)
-		if v.Type == TYPE_INT64 {
-			rec.AddInt64(asgn.Column, v.I64)
-		} else {
-			rec.AddStr(asgn.Column, v.Str)
-		}
-	}
-	if s.Where != nil {
-		if err := addWhereToRecord(&rec, s.Where); err != nil {
-			return nil, err
-		}
+		setRecordCol(&rec, asgn.Column, literalToValue(lit))
 	}
 
-	ok, err := db.Update(s.Table, rec)
+	// 4. Write back the merged complete row.
+	ok, err = db.Update(s.Table, rec)
 	if err != nil {
 		return nil, err
 	}
