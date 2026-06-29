@@ -31,6 +31,7 @@ type KV struct {
 	version uint64 // monotonic commit counter; persisted in the meta page
 	// TODO: protect with a mutex before adding concurrent goroutines.
 	ongoing []uint64
+	history []CommittedTX // recent committed writes; used to detect conflicts
 }
 
 const (
@@ -38,12 +39,25 @@ const (
 	FLAG_UPDATED = byte(2)
 )
 
+// KeyRange represents an inclusive [start, stop] key interval.
+type KeyRange struct {
+	start []byte
+	stop  []byte
+}
+
+// CommittedTX records the keys written by a committed transaction.
+type CommittedTX struct {
+	version uint64
+	writes  []KeyRange
+}
+
 type KVTX struct {
 	db       *KV
 	meta     []byte // for rollback
 	version  uint64 // KV.version at Begin time; used to track this reader in KV.ongoing
 	snapshot BTree  // read-only snapshot of the DB at TX start
 	pending  BTree  // in-memory tree; values are prefixed by FLAG_DELETED or FLAG_UPDATED
+	reads    []KeyRange
 }
 
 type FreeList struct {
@@ -465,6 +479,41 @@ func (node LNode) setVersion(idx int, ver uint64) {
 	binary.LittleEndian.PutUint64(node[pos:], ver)
 }
 
+// --- Conflict detection ---
+
+func rangesOverlap(a, b []KeyRange) bool {
+	for _, ar := range a {
+		for _, br := range b {
+			if bytes.Compare(ar.start, br.stop) <= 0 && bytes.Compare(br.start, ar.stop) <= 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func detectConflicts(kv *KV, tx *KVTX) bool {
+	for i := len(kv.history) - 1; i >= 0; i-- {
+		if kv.history[i].version <= tx.version {
+			break // history is ordered; nothing older can conflict
+		}
+		if rangesOverlap(tx.reads, kv.history[i].writes) {
+			return true
+		}
+	}
+	return false
+}
+
+// trimHistory drops entries that no active reader can ever conflict against.
+func trimHistory(kv *KV) {
+	oldest := minVersion(kv.ongoing, kv.version)
+	i := 0
+	for i < len(kv.history) && kv.history[i].version <= oldest {
+		i++
+	}
+	kv.history = append([]CommittedTX(nil), kv.history[i:]...)
+}
+
 // --- Version helpers ---
 
 // removeVersion removes the first occurrence of ver from s.
@@ -531,12 +580,20 @@ func (kv *KV) Begin(tx *KVTX) {
 }
 
 // Commit replays pending changes into the on-disk tree, then flushes.
+// Returns an error if the transaction conflicts with a more recent commit.
 func (kv *KV) Commit(tx *KVTX) error {
+	if detectConflicts(kv, tx) {
+		kv.Abort(tx)
+		return fmt.Errorf("serialization failure")
+	}
 	kv.prepareCommit(tx) // removes tx from ongoing, bumps version + curVer, resets maxVer
 
+	var writes []KeyRange
 	iter := tx.pending.Seek([]byte{}, CMP_GT) // CMP_GT skips the guard entry
 	for iter.Valid() {
 		key, val := iter.Deref()
+		k := append([]byte(nil), key...)
+		writes = append(writes, KeyRange{k, k})
 		switch val[0] {
 		case FLAG_UPDATED:
 			kv.tree.Insert(key, val[1:])
@@ -545,6 +602,10 @@ func (kv *KV) Commit(tx *KVTX) error {
 		}
 		iter.Next()
 	}
+	if len(writes) > 0 {
+		kv.history = append(kv.history, CommittedTX{kv.version, writes})
+	}
+	trimHistory(kv)
 	return updateOrRevert(tx.db, tx.meta)
 }
 
@@ -553,10 +614,12 @@ func (kv *KV) Commit(tx *KVTX) error {
 func (kv *KV) Abort(tx *KVTX) {
 	kv.ongoing = removeVersion(kv.ongoing, tx.version)
 	kv.free.maxVer = minVersion(kv.ongoing, kv.version)
+	trimHistory(kv)
 }
 
 // Get checks pending first (honouring deleted flags), then falls back to snapshot.
 func (tx *KVTX) Get(key []byte) ([]byte, bool) {
+	tx.reads = append(tx.reads, KeyRange{key, key}) // record dependency for conflict detection
 	if val, ok := tx.pending.Get(key); ok {
 		if val[0] == FLAG_DELETED {
 			return nil, false

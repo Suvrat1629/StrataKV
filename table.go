@@ -421,6 +421,16 @@ func dbScan(tx *KVTX, tdef *TableDef, req *Scanner) error {
 	keyStart := encodeKeyPartial(nil, tdef.Prefixes[req.index], vals1, req.Cmp1)
 	req.keyEnd = encodeKeyPartial(nil, tdef.Prefixes[req.index], vals2, req.Cmp2)
 	req.iter = tx.Seek(keyStart, req.Cmp1)
+
+	// Track the scanned range without the CMP_GT/CMP_LE sentinel (0xff) so that
+	// keys just past the bound are not excluded from overlap checks (false negatives).
+	readKey1 := encodeKey(nil, tdef.Prefixes[req.index], vals1)
+	readKey2 := encodeKey(nil, tdef.Prefixes[req.index], vals2)
+	if req.Cmp1 > 0 { // ascending: Key1 is lower bound, Key2 is upper bound
+		tx.reads = append(tx.reads, KeyRange{readKey1, readKey2})
+	} else { // descending: Key1 is upper bound, Key2 is lower bound
+		tx.reads = append(tx.reads, KeyRange{readKey2, readKey1})
+	}
 	return nil
 }
 

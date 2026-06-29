@@ -617,6 +617,103 @@ func TestKVTXReadYourWrites(t *testing.T) {
 	}
 }
 
+// TestKVTXConflict verifies that a transaction whose read set overlaps with a
+// concurrently committed write is rejected with a serialization failure.
+func TestKVTXConflict(t *testing.T) {
+	db := kvOpen(t, t.TempDir()+"/test.db")
+	defer db.Close()
+
+	if err := db.Set([]byte("a"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+
+	// TX1 reads "a" — creates a dependency on that key.
+	var tx1 KVTX
+	db.Begin(&tx1)
+	if _, ok := tx1.Get([]byte("a")); !ok {
+		t.Fatal("tx1: Get(a) should find the key")
+	}
+
+	// TX2 overwrites "a" and commits successfully.
+	var tx2 KVTX
+	db.Begin(&tx2)
+	tx2.Update(&UpdateReq{Key: []byte("a"), Val: []byte("v2"), Mode: MODE_UPSERT})
+	if err := db.Commit(&tx2); err != nil {
+		t.Fatalf("tx2 commit: %v", err)
+	}
+
+	// TX1 must now be rejected because its read of "a" conflicts with TX2's write.
+	if err := db.Commit(&tx1); err == nil {
+		t.Fatal("tx1 commit: expected serialization failure, got nil")
+	}
+
+	// The committed value must be TX2's.
+	v, ok := db.Get([]byte("a"))
+	if !ok || string(v) != "v2" {
+		t.Fatalf("after conflict: Get(a) = %q %v, want v2 true", v, ok)
+	}
+}
+
+// TestKVTXNoConflict verifies that two transactions reading and writing
+// completely disjoint keys can both commit successfully.
+func TestKVTXNoConflict(t *testing.T) {
+	db := kvOpen(t, t.TempDir()+"/test.db")
+	defer db.Close()
+
+	if err := db.Set([]byte("a"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Set([]byte("b"), []byte("w1")); err != nil {
+		t.Fatal(err)
+	}
+
+	// TX1 reads "a".
+	var tx1 KVTX
+	db.Begin(&tx1)
+	if _, ok := tx1.Get([]byte("a")); !ok {
+		t.Fatal("tx1: Get(a) should find the key")
+	}
+
+	// TX2 writes "b" (disjoint from TX1's read set) and commits.
+	var tx2 KVTX
+	db.Begin(&tx2)
+	tx2.Update(&UpdateReq{Key: []byte("b"), Val: []byte("w2"), Mode: MODE_UPSERT})
+	if err := db.Commit(&tx2); err != nil {
+		t.Fatalf("tx2 commit: %v", err)
+	}
+
+	// TX1 must commit without conflict.
+	if err := db.Commit(&tx1); err != nil {
+		t.Fatalf("tx1 commit: %v", err)
+	}
+}
+
+// TestKVTXHistoryTrimmed verifies that once all readers have exited, the
+// conflict history is fully trimmed so it does not grow unboundedly.
+func TestKVTXHistoryTrimmed(t *testing.T) {
+	db := kvOpen(t, t.TempDir()+"/test.db")
+	defer db.Close()
+
+	// Run several commit cycles; each should leave no residual history once
+	// no concurrent reader is open.
+	for i := range 5 {
+		var tx KVTX
+		db.Begin(&tx)
+		tx.Update(&UpdateReq{
+			Key:  fmt.Appendf(nil, "k%d", i),
+			Val:  []byte("v"),
+			Mode: MODE_UPSERT,
+		})
+		if err := db.Commit(&tx); err != nil {
+			t.Fatalf("commit %d: %v", i, err)
+		}
+		if len(db.history) != 0 {
+			t.Fatalf("after commit %d with no concurrent readers: history len = %d, want 0",
+				i, len(db.history))
+		}
+	}
+}
+
 // TestKVFuzzRefMap runs 500 random Set/Del/Get ops across a key space,
 // comparing every result against a reference map, with periodic reopens.
 func TestKVFuzzRefMap(t *testing.T) {
