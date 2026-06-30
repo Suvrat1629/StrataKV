@@ -1,4 +1,4 @@
-package stratakv
+package sql
 
 import (
 	"fmt"
@@ -120,12 +120,12 @@ func (p *Parser) parseSelect() (*SelectStmt, error) {
 	if _, err := p.expect(FROM); err != nil {
 		return nil, err
 	}
-	table, err := p.expect(IDENT)
+	tbl, err := p.expect(IDENT)
 	if err != nil {
 		return nil, err
 	}
 
-	stmt := &SelectStmt{Columns: cols, Table: table.Literal}
+	stmt := &SelectStmt{Columns: cols, Table: tbl.Literal}
 
 	if p.peek().Type == WHERE {
 		p.advance()
@@ -181,11 +181,11 @@ func (p *Parser) parseInsert() (*InsertStmt, error) {
 	if _, err := p.expect(INTO); err != nil {
 		return nil, err
 	}
-	table, err := p.expect(IDENT)
+	tbl, err := p.expect(IDENT)
 	if err != nil {
 		return nil, err
 	}
-	stmt := &InsertStmt{Table: table.Literal}
+	stmt := &InsertStmt{Table: tbl.Literal}
 
 	// optional column list: INSERT INTO t (a, b) VALUES ...
 	if p.peek().Type == LPAREN {
@@ -237,14 +237,14 @@ func (p *Parser) parseInsert() (*InsertStmt, error) {
 
 func (p *Parser) parseUpdate() (*UpdateStmt, error) {
 	p.advance() // consume UPDATE
-	table, err := p.expect(IDENT)
+	tbl, err := p.expect(IDENT)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(SET); err != nil {
 		return nil, err
 	}
-	stmt := &UpdateStmt{Table: table.Literal}
+	stmt := &UpdateStmt{Table: tbl.Literal}
 
 	asgn, err := p.parseAssignment()
 	if err != nil {
@@ -292,11 +292,11 @@ func (p *Parser) parseDelete() (*DeleteStmt, error) {
 	if _, err := p.expect(FROM); err != nil {
 		return nil, err
 	}
-	table, err := p.expect(IDENT)
+	tbl, err := p.expect(IDENT)
 	if err != nil {
 		return nil, err
 	}
-	stmt := &DeleteStmt{Table: table.Literal}
+	stmt := &DeleteStmt{Table: tbl.Literal}
 	if p.peek().Type == WHERE {
 		p.advance()
 		var err error
@@ -315,14 +315,14 @@ func (p *Parser) parseCreate() (*CreateStmt, error) {
 	if _, err := p.expect(TABLE); err != nil {
 		return nil, err
 	}
-	table, err := p.expect(IDENT)
+	tbl, err := p.expect(IDENT)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(LPAREN); err != nil {
 		return nil, err
 	}
-	stmt := &CreateStmt{Table: table.Literal}
+	stmt := &CreateStmt{Table: tbl.Literal}
 
 	for {
 		if p.peek().Type == PRIMARY {

@@ -1,4 +1,4 @@
-package stratakv
+package sql
 
 // Expr is implemented by all expression node types.
 type Expr interface {

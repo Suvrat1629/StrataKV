@@ -1,12 +1,14 @@
-package stratakv
+package sql
 
 import (
 	"testing"
+
+	"stratakv/table"
 )
 
-func openTestDB(t *testing.T) *DB {
+func openTestDB(t *testing.T) *table.DB {
 	t.Helper()
-	db := &DB{Path: t.TempDir() + "/t.db"}
+	db := &table.DB{Path: t.TempDir() + "/t.db"}
 	if err := db.Open(); err != nil {
 		t.Fatalf("DB.Open: %v", err)
 	}
@@ -14,11 +16,11 @@ func openTestDB(t *testing.T) *DB {
 	return db
 }
 
-func mustExecute(t *testing.T, db *DB, sql string) *Result {
+func mustExecute(t *testing.T, db *table.DB, query string) *Result {
 	t.Helper()
-	r, err := Execute(db, sql)
+	r, err := Execute(db, query)
 	if err != nil {
-		t.Fatalf("Execute(%q): %v", sql, err)
+		t.Fatalf("Execute(%q): %v", query, err)
 	}
 	return r
 }
@@ -288,7 +290,6 @@ func TestExecuteSecondaryIndex(t *testing.T) {
 	})
 
 	t.Run("secondary index range scan", func(t *testing.T) {
-		// dept=10 employees: alice and carol; both in dept 10.
 		r := mustExecute(t, db, "SELECT id FROM employees WHERE email >= 'alice@co.com' AND email <= 'bob@co.com'")
 		if len(r.Rows) != 2 {
 			t.Fatalf("want 2 rows, got %d", len(r.Rows))
@@ -313,7 +314,6 @@ func TestExecutePrimaryKey(t *testing.T) {
 
 	t.Run("table-level composite PK", func(t *testing.T) {
 		db := openTestDB(t)
-		// a and b form the composite PK; they must be the leading columns.
 		mustExecute(t, db, "CREATE TABLE events (a INT64, b INT64, name BYTES, PRIMARY KEY (a, b))")
 		mustExecute(t, db, "INSERT INTO events VALUES (1, 10, 'alpha')")
 		mustExecute(t, db, "INSERT INTO events VALUES (1, 20, 'beta')")
@@ -324,7 +324,6 @@ func TestExecutePrimaryKey(t *testing.T) {
 		if len(r.Rows) != 2 {
 			t.Fatalf("want 2 rows for a=1, got %d", len(r.Rows))
 		}
-		// Rows come back in PK order (a=1,b=10 then a=1,b=20).
 		if r.Rows[0].Get("b").I64 != 10 || string(r.Rows[0].Get("name").Str) != "alpha" {
 			t.Errorf("row[0] unexpected: %+v", r.Rows[0])
 		}
@@ -352,7 +351,6 @@ func TestExecutePrimaryKey(t *testing.T) {
 
 	t.Run("composite PK with non-leading columns is rejected", func(t *testing.T) {
 		db := openTestDB(t)
-		// 'name' is declared first but 'id' is named as PK — invalid.
 		_, err := Execute(db, "CREATE TABLE bad (name BYTES, id INT64, PRIMARY KEY (id))")
 		if err == nil {
 			t.Fatal("expected error for non-leading PK columns, got nil")

@@ -1,4 +1,4 @@
-package stratakv
+package btree
 
 import (
 	"bytes"
@@ -28,6 +28,23 @@ type BTree struct {
 	get func(uint64) []byte // dereferences a pointer
 	new func([]byte) uint64 // allocate a new page
 	del func(uint64)        // deallocate a page
+}
+
+// NewBTree creates a BTree with the given page-management callbacks.
+func NewBTree(get func(uint64) []byte, newFn func([]byte) uint64, del func(uint64)) BTree {
+	return BTree{get: get, new: newFn, del: del}
+}
+
+// Root returns the current root page pointer.
+func (tree *BTree) Root() uint64 { return tree.root }
+
+// SetRoot sets the root page pointer.
+func (tree *BTree) SetRoot(root uint64) { tree.root = root }
+
+// Snapshot returns a read-only BTree sharing this tree's root but with the
+// provided get function. The returned tree has no write callbacks.
+func (tree BTree) Snapshot(get func(uint64) []byte) BTree {
+	return BTree{root: tree.root, get: get}
 }
 
 // --- Header accessors ---
@@ -108,7 +125,6 @@ func (node BNode) getVal(idx uint16) []byte {
 // --- Lookup ---
 
 // returns the first kid node whose range intersects the key
-// will implement binary search here later
 func nodeLookupLE(node BNode, key []byte) uint16 {
 	nkeys := node.nkeys()
 	found := uint16(0)
@@ -208,7 +224,6 @@ func nodeReplaceKidN(tree *BTree, new BNode, old BNode, idx uint16, kids ...BNod
 	nodeAppendRange(new, old, 0, 0, idx)
 	for i, node := range kids {
 		nodeAppendKV(new, idx+uint16(i), tree.new(node), node.getKey(0), nil)
-		//					 ^position	  ^pointer		 ^key			 ^val
 	}
 	nodeAppendRange(new, old, idx+inc, idx+1, old.nkeys()-(idx+1))
 }
@@ -300,13 +315,7 @@ func shouldMerge(tree *BTree, node BNode, idx uint16, updated BNode) (int, BNode
 
 // --- Recursive tree operations ---
 
-// insert a KV into a node, the result might be split.
-// the caller is responsible for deallocating the input node
-// and splitting and allocating result nodes.
 func treeInsert(tree *BTree, node BNode, key []byte, val []byte) BNode {
-
-	// the result node.
-	// its allowed to be bigger than 1 page and will be split if so
 	new := BNode(make([]byte, 2*BTREE_PAGE_SIZE))
 
 	idx := nodeLookupLE(node, key)

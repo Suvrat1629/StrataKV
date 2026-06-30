@@ -1,10 +1,13 @@
-package stratakv
+package table
 
 import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"slices"
+
+	"stratakv/btree"
+	"stratakv/kv"
 )
 
 // Column types
@@ -37,27 +40,25 @@ type TableDef struct {
 
 type DB struct {
 	Path string
-	kv   KV
+	kv   kv.KV
 }
 
 type DBTX struct {
-	kv KVTX
+	kv kv.KVTX
 	db *DB
 }
 
 // Scanner holds the state for an active range scan.
-// Cmp1 is the start-bound comparison, Cmp2 is the end-bound comparison.
-// For ascending scans Cmp1 > 0 and Cmp2 < 0; for descending, reversed.
 type Scanner struct {
 	Cmp1 int // CMP_?? — comparison for Key1 (start bound)
 	Cmp2 int // CMP_?? — comparison for Key2 (end bound)
 	Key1 Record
 	Key2 Record
 	// internal
-	tx     *KVTX
+	tx     *kv.KVTX
 	tdef   *TableDef
 	index  int // which index is being scanned (0 = primary)
-	iter   *CombinedIter
+	iter   *kv.CombinedIter
 	keyEnd []byte // encoded end key for bound checks
 }
 
@@ -125,7 +126,7 @@ func encodeKey(out []byte, prefix uint32, vals []Value) []byte {
 
 func encodeKeyPartial(out []byte, prefix uint32, vals []Value, cmp int) []byte {
 	out = encodeKey(out, prefix, vals)
-	if cmp == CMP_GT || cmp == CMP_LE {
+	if cmp == btree.CMP_GT || cmp == btree.CMP_LE {
 		out = append(out, 0xff) // unreachable +infinity sentinel
 	}
 	return out
@@ -207,7 +208,6 @@ func unescapeString(in []byte) []byte {
 // --- Internal helpers ---
 
 // checkRecord reorders and validates the record against the schema.
-// n must be either len(tdef.Indexes[0]) (PK-only) or len(tdef.Cols) (full row).
 func checkRecord(tdef *TableDef, rec Record, n int) ([]Value, error) {
 	if n != len(tdef.Indexes[0]) && n != len(tdef.Cols) {
 		return nil, fmt.Errorf("checkRecord: bad n=%d", n)
@@ -229,7 +229,7 @@ func checkRecord(tdef *TableDef, rec Record, n int) ([]Value, error) {
 	return values, nil
 }
 
-func getTableDef(tx *KVTX, name string) *TableDef {
+func getTableDef(tx *kv.KVTX, name string) *TableDef {
 	rec := (&Record{}).AddStr("name", []byte(name))
 	ok, err := dbGet(tx, TDEF_TABLE, rec)
 	assert(err == nil)
@@ -242,7 +242,7 @@ func getTableDef(tx *KVTX, name string) *TableDef {
 	return tdef
 }
 
-func dbGet(tx *KVTX, tdef *TableDef, rec *Record) (bool, error) {
+func dbGet(tx *kv.KVTX, tdef *TableDef, rec *Record) (bool, error) {
 	npk := len(tdef.Indexes[0])
 	values, err := checkRecord(tdef, *rec, npk)
 	if err != nil {
@@ -262,7 +262,7 @@ func dbGet(tx *KVTX, tdef *TableDef, rec *Record) (bool, error) {
 	return true, nil
 }
 
-func dbUpdate(tx *KVTX, tdef *TableDef, rec Record, mode int) (bool, error) {
+func dbUpdate(tx *kv.KVTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 	npk := len(tdef.Indexes[0])
 	values, err := checkRecord(tdef, rec, len(tdef.Cols))
 	if err != nil {
@@ -271,7 +271,7 @@ func dbUpdate(tx *KVTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
 	val := encodeValues(nil, values[npk:])
 
-	req := &UpdateReq{Key: key, Val: val, Mode: mode}
+	req := &btree.UpdateReq{Key: key, Val: val, Mode: mode}
 	tx.Update(req)
 
 	if req.Updated && !req.Added && len(tdef.Indexes) > 1 {
@@ -341,24 +341,24 @@ func indexKey(tdef *TableDef, index int, vals []Value) []byte {
 	return encodeKey(nil, tdef.Prefixes[index], combined)
 }
 
-func addIndexKeys(tx *KVTX, tdef *TableDef, vals []Value) error {
+func addIndexKeys(tx *kv.KVTX, tdef *TableDef, vals []Value) error {
 	for i := 1; i < len(tdef.Indexes); i++ {
-		req := &UpdateReq{Key: indexKey(tdef, i, vals), Val: nil, Mode: MODE_UPSERT}
+		req := &btree.UpdateReq{Key: indexKey(tdef, i, vals), Val: nil, Mode: btree.MODE_UPSERT}
 		tx.Update(req)
 	}
 	return nil
 }
 
-func deleteIndexKeys(tx *KVTX, tdef *TableDef, vals []Value) error {
+func deleteIndexKeys(tx *kv.KVTX, tdef *TableDef, vals []Value) error {
 	for i := 1; i < len(tdef.Indexes); i++ {
-		req := &DeleteReq{Key: indexKey(tdef, i, vals)}
+		req := &btree.DeleteReq{Key: indexKey(tdef, i, vals)}
 		deleted := tx.Del(req)
 		assert(deleted)
 	}
 	return nil
 }
 
-func dbDelete(tx *KVTX, tdef *TableDef, rec Record) (bool, error) {
+func dbDelete(tx *kv.KVTX, tdef *TableDef, rec Record) (bool, error) {
 	npk := len(tdef.Indexes[0])
 	values, err := checkRecord(tdef, rec, npk)
 	if err != nil {
@@ -379,7 +379,7 @@ func dbDelete(tx *KVTX, tdef *TableDef, rec Record) (bool, error) {
 	}
 
 	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
-	req := &DeleteReq{Key: key}
+	req := &btree.DeleteReq{Key: key}
 	if !tx.Del(req) {
 		return false, nil
 	}
@@ -392,10 +392,7 @@ func dbDelete(tx *KVTX, tdef *TableDef, rec Record) (bool, error) {
 	return true, nil
 }
 
-func dbScan(tx *KVTX, tdef *TableDef, req *Scanner) error {
-	// Cmp1 and Cmp2 must have opposite signs: one side opens the range, the
-	// other closes it. Ascending: Cmp1 > 0 (GE/GT), Cmp2 < 0 (LE/LT).
-	// Descending: Cmp1 < 0 (LE/LT), Cmp2 > 0 (GE/GT).
+func dbScan(tx *kv.KVTX, tdef *TableDef, req *Scanner) error {
 	switch {
 	case req.Cmp1 > 0 && req.Cmp2 < 0: // ascending
 	case req.Cmp1 < 0 && req.Cmp2 > 0: // descending
@@ -422,14 +419,12 @@ func dbScan(tx *KVTX, tdef *TableDef, req *Scanner) error {
 	req.keyEnd = encodeKeyPartial(nil, tdef.Prefixes[req.index], vals2, req.Cmp2)
 	req.iter = tx.Seek(keyStart, req.Cmp1)
 
-	// Track the scanned range without the CMP_GT/CMP_LE sentinel (0xff) so that
-	// keys just past the bound are not excluded from overlap checks (false negatives).
 	readKey1 := encodeKey(nil, tdef.Prefixes[req.index], vals1)
 	readKey2 := encodeKey(nil, tdef.Prefixes[req.index], vals2)
-	if req.Cmp1 > 0 { // ascending: Key1 is lower bound, Key2 is upper bound
-		tx.reads = append(tx.reads, KeyRange{readKey1, readKey2})
-	} else { // descending: Key1 is upper bound, Key2 is lower bound
-		tx.reads = append(tx.reads, KeyRange{readKey2, readKey1})
+	if req.Cmp1 > 0 {
+		tx.AddRead(readKey1, readKey2)
+	} else {
+		tx.AddRead(readKey2, readKey1)
 	}
 	return nil
 }
@@ -495,7 +490,7 @@ func (db *DB) Get(table string, rec *Record) (bool, error) {
 func (db *DB) Upsert(table string, rec Record) (bool, error) {
 	var tx DBTX
 	db.Begin(&tx)
-	ok, err := tx.Set(table, rec, MODE_UPSERT)
+	ok, err := tx.Set(table, rec, btree.MODE_UPSERT)
 	if err != nil {
 		db.Abort(&tx)
 		return false, err
@@ -506,7 +501,7 @@ func (db *DB) Upsert(table string, rec Record) (bool, error) {
 func (db *DB) Insert(table string, rec Record) (bool, error) {
 	var tx DBTX
 	db.Begin(&tx)
-	ok, err := tx.Set(table, rec, MODE_INSERT_ONLY)
+	ok, err := tx.Set(table, rec, btree.MODE_INSERT_ONLY)
 	if err != nil || !ok {
 		db.Abort(&tx)
 		if err != nil {
@@ -520,7 +515,7 @@ func (db *DB) Insert(table string, rec Record) (bool, error) {
 func (db *DB) Update(table string, rec Record) (bool, error) {
 	var tx DBTX
 	db.Begin(&tx)
-	ok, err := tx.Set(table, rec, MODE_UPDATE_ONLY)
+	ok, err := tx.Set(table, rec, btree.MODE_UPDATE_ONLY)
 	if err != nil || !ok {
 		db.Abort(&tx)
 		return false, err
@@ -539,16 +534,29 @@ func (db *DB) Delete(table string, rec Record) (bool, error) {
 	return true, db.Commit(&tx)
 }
 
-func (db *DB) Scan(table string, req *Scanner) error {
+func (db *DB) Scan(tableName string, req *Scanner) error {
 	// heap-allocate so the KVTX outlives this function (Scanner holds req.tx)
-	tx := new(KVTX)
+	tx := new(kv.KVTX)
 	db.kv.Begin(tx)
-	tdef := getTableDef(tx, table)
+	tdef := getTableDef(tx, tableName)
 	if tdef == nil {
 		db.kv.Abort(tx)
-		return fmt.Errorf("table not found: %s", table)
+		return fmt.Errorf("table not found: %s", tableName)
 	}
 	return dbScan(tx, tdef, req)
+}
+
+// TableDef looks up a table definition by name.
+// Returns nil and an error if the table does not exist.
+func (db *DB) TableDef(name string) (*TableDef, error) {
+	var tx DBTX
+	db.Begin(&tx)
+	defer db.Abort(&tx)
+	tdef := getTableDef(&tx.kv, name)
+	if tdef == nil {
+		return nil, fmt.Errorf("table not found: %s", name)
+	}
+	return tdef, nil
 }
 
 // --- Schema management ---
@@ -590,7 +598,7 @@ func (db *DB) TableNew(tdef *TableDef) error {
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], nextPrefix+uint32(len(tdef.Indexes)))
 	meta.Get("val").Str = buf[:]
-	if _, err := dbUpdate(&tx.kv, TDEF_META, *meta, MODE_UPSERT); err != nil {
+	if _, err := dbUpdate(&tx.kv, TDEF_META, *meta, btree.MODE_UPSERT); err != nil {
 		db.Abort(&tx)
 		return err
 	}
@@ -599,7 +607,7 @@ func (db *DB) TableNew(tdef *TableDef) error {
 	val, err := json.Marshal(tdef)
 	assert(err == nil)
 	table.AddStr("def", val)
-	if _, err := dbUpdate(&tx.kv, TDEF_TABLE, *table, MODE_INSERT_ONLY); err != nil {
+	if _, err := dbUpdate(&tx.kv, TDEF_TABLE, *table, btree.MODE_INSERT_ONLY); err != nil {
 		db.Abort(&tx)
 		return err
 	}
@@ -652,7 +660,7 @@ func tableDefCheck(tdef *TableDef) error {
 
 func (sc *Scanner) Close() {
 	if sc.tx != nil {
-		sc.tx.db.Abort(sc.tx)
+		sc.tx.Rollback()
 		sc.tx = nil
 	}
 }
@@ -662,7 +670,7 @@ func (sc *Scanner) Valid() bool {
 		return false
 	}
 	key, _ := sc.iter.Deref()
-	return cmpOK(key, sc.Cmp2, sc.keyEnd)
+	return btree.CmpOK(key, sc.Cmp2, sc.keyEnd)
 }
 
 func (sc *Scanner) Next() {
@@ -733,4 +741,12 @@ func (sc *Scanner) Deref(rec *Record) {
 	ok, err := dbGet(sc.tx, tdef, &pkRec)
 	assert(err == nil && ok)
 	*rec = pkRec
+}
+
+// --- Utilities ---
+
+func assert(condition bool) {
+	if !condition {
+		panic("database structural assertion failed")
+	}
 }
