@@ -1,4 +1,4 @@
-package stratakv
+package btree
 
 import (
 	"bytes"

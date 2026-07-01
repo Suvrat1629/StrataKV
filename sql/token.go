@@ -1,4 +1,4 @@
-package stratakv
+package sql
 
 import (
 	"fmt"
@@ -26,6 +26,8 @@ const (
 	BY
 	ASC
 	DESC
+	PRIMARY
+	KEY
 
 	// literals / identifiers
 	IDENT
@@ -56,6 +58,7 @@ var tokenTypeNames = map[TokenType]string{
 	UPDATE: "UPDATE", SET: "SET", DELETE: "DELETE",
 	CREATE: "CREATE", TABLE: "TABLE", AND: "AND",
 	ORDER: "ORDER", BY: "BY", ASC: "ASC", DESC: "DESC",
+	PRIMARY: "PRIMARY", KEY: "KEY",
 	IDENT: "IDENT", INT: "INT", STRING: "STRING",
 	EQ: "=", LT: "<", GT: ">", LTE: "<=", GTE: ">=",
 	LPAREN: "(", RPAREN: ")", COMMA: ",", STAR: "*", SEMI: ";",
@@ -75,6 +78,7 @@ var keywords = map[string]TokenType{
 	"update": UPDATE, "set": SET, "delete": DELETE,
 	"create": CREATE, "table": TABLE, "and": AND,
 	"order": ORDER, "by": BY, "asc": ASC, "desc": DESC,
+	"primary": PRIMARY, "key": KEY,
 }
 
 type Token struct {

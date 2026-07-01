@@ -1,21 +1,24 @@
-package stratakv
+package sql
 
 import (
 	"bytes"
 	"fmt"
 	"sort"
 	"strings"
+
+	"stratakv/btree"
+	"stratakv/table"
 )
 
 // Result holds the output of a SQL statement.
 type Result struct {
-	Rows     []Record
+	Rows     []table.Record
 	Affected int
 }
 
 // Execute parses sql and runs it against db.
-func Execute(db *DB, sql string) (*Result, error) {
-	stmt, err := Parse(sql)
+func Execute(db *table.DB, query string) (*Result, error) {
+	stmt, err := Parse(query)
 	if err != nil {
 		return nil, err
 	}
@@ -37,24 +40,13 @@ func Execute(db *DB, sql string) (*Result, error) {
 
 // --- Helpers ---
 
-func lookupTdef(db *DB, table string) (*TableDef, error) {
-	var tx DBTX
-	db.Begin(&tx)
-	defer db.Abort(&tx)
-	tdef := getTableDef(&tx.kv, table)
-	if tdef == nil {
-		return nil, fmt.Errorf("table not found: %s", table)
-	}
-	return tdef, nil
-}
-
 // literalToValue converts a parsed literal to a storage Value, inferring the
 // storage type from the literal kind (INT→TYPE_INT64, STRING→TYPE_BYTES).
-func literalToValue(lit *LiteralExpr) Value {
+func literalToValue(lit *LiteralExpr) table.Value {
 	if lit.Type == int(INT) {
-		return Value{Type: TYPE_INT64, I64: lit.Int}
+		return table.Value{Type: table.TYPE_INT64, I64: lit.Int}
 	}
-	return Value{Type: TYPE_BYTES, Str: []byte(lit.Str)}
+	return table.Value{Type: table.TYPE_BYTES, Str: []byte(lit.Str)}
 }
 
 // opToCMP maps a SQL operator string to a CMP_* constant.
@@ -62,13 +54,13 @@ func literalToValue(lit *LiteralExpr) Value {
 func opToCMP(op string) (cmp int, isEQ bool) {
 	switch op {
 	case ">=":
-		return CMP_GE, false
+		return btree.CMP_GE, false
 	case ">":
-		return CMP_GT, false
+		return btree.CMP_GT, false
 	case "<=":
-		return CMP_LE, false
+		return btree.CMP_LE, false
 	case "<":
-		return CMP_LT, false
+		return btree.CMP_LT, false
 	case "=":
 		return 0, true
 	}
@@ -169,9 +161,9 @@ func analyzeWhere(expr Expr, pkCol string) (whereInfo, error) {
 		return whereInfo{
 			col:       c.col,
 			isPKPoint: c.col == pkCol,
-			cmp1:      CMP_GE,
+			cmp1:      btree.CMP_GE,
 			lit1:      c.lit,
-			cmp2:      CMP_LE,
+			cmp2:      btree.CMP_LE,
 			lit2:      c.lit,
 		}, nil
 	}
@@ -179,9 +171,9 @@ func analyzeWhere(expr Expr, pkCol string) (whereInfo, error) {
 	info := whereInfo{col: c.col}
 	if c.cmp > 0 { // lower bound only
 		info.cmp1, info.lit1 = c.cmp, c.lit
-		info.cmp2 = CMP_LE // upper bound is open (nil lit2 → empty key)
+		info.cmp2 = btree.CMP_LE // upper bound is open (nil lit2 → empty key)
 	} else { // upper bound only
-		info.cmp1 = CMP_GE // lower bound is open (nil lit1 → empty key)
+		info.cmp1 = btree.CMP_GE // lower bound is open (nil lit1 → empty key)
 		info.cmp2, info.lit2 = c.cmp, c.lit
 	}
 	return info, nil
@@ -190,24 +182,24 @@ func analyzeWhere(expr Expr, pkCol string) (whereInfo, error) {
 // buildScanKey builds the Scanner key record for a column+literal pair.
 // A nil lit means "unbounded": returns an empty Record which encodes to just
 // the table prefix, acting as ±infinity in the B-tree key space.
-func buildScanKey(col string, lit *LiteralExpr) Record {
+func buildScanKey(col string, lit *LiteralExpr) table.Record {
 	if lit == nil {
-		return Record{} // empty → prefix-only key covers the entire table
+		return table.Record{} // empty → prefix-only key covers the entire table
 	}
 	v := literalToValue(lit)
-	return Record{Cols: []string{col}, Vals: []Value{v}}
+	return table.Record{Cols: []string{col}, Vals: []table.Value{v}}
 }
 
 // runScan opens an ascending range scan [key1, key2] and collects all rows.
-func runScan(db *DB, table string, cmp1, cmp2 int, key1, key2 Record) ([]Record, error) {
-	sc := &Scanner{Cmp1: cmp1, Cmp2: cmp2, Key1: key1, Key2: key2}
-	if err := db.Scan(table, sc); err != nil {
+func runScan(db *table.DB, tbl string, cmp1, cmp2 int, key1, key2 table.Record) ([]table.Record, error) {
+	sc := &table.Scanner{Cmp1: cmp1, Cmp2: cmp2, Key1: key1, Key2: key2}
+	if err := db.Scan(tbl, sc); err != nil {
 		return nil, err
 	}
 	defer sc.Close()
-	var rows []Record
+	var rows []table.Record
 	for ; sc.Valid(); sc.Next() {
-		var rec Record
+		var rec table.Record
 		sc.Deref(&rec)
 		rows = append(rows, rec)
 	}
@@ -215,8 +207,8 @@ func runScan(db *DB, table string, cmp1, cmp2 int, key1, key2 Record) ([]Record,
 }
 
 // compareValues returns -1, 0, or 1 for a < b, a == b, a > b.
-func compareValues(a, b Value) int {
-	if a.Type == TYPE_INT64 {
+func compareValues(a, b table.Value) int {
+	if a.Type == table.TYPE_INT64 {
 		switch {
 		case a.I64 < b.I64:
 			return -1
@@ -230,7 +222,7 @@ func compareValues(a, b Value) int {
 }
 
 // sortRows sorts rows in place according to the ORDER BY clauses.
-func sortRows(rows []Record, orderBy []OrderClause) {
+func sortRows(rows []table.Record, orderBy []OrderClause) {
 	sort.SliceStable(rows, func(i, j int) bool {
 		for _, oc := range orderBy {
 			vi := rows[i].Get(oc.Column)
@@ -252,8 +244,8 @@ func sortRows(rows []Record, orderBy []OrderClause) {
 }
 
 // projectRows trims each row to only the requested columns, in the order given.
-func projectRows(rows []Record, cols []string) []Record {
-	out := make([]Record, len(rows))
+func projectRows(rows []table.Record, cols []string) []table.Record {
+	out := make([]table.Record, len(rows))
 	for i, row := range rows {
 		for _, col := range cols {
 			if v := row.Get(col); v != nil {
@@ -268,7 +260,7 @@ func projectRows(rows []Record, cols []string) []Record {
 // addWhereToRecord extracts column=value pairs from a WHERE expression (must
 // be "col = lit" equalities) and appends them to rec. Used by UPDATE/DELETE to
 // supply PK columns without a separate schema lookup.
-func addWhereToRecord(rec *Record, expr Expr) error {
+func addWhereToRecord(rec *table.Record, expr Expr) error {
 	bin, ok := expr.(*BinaryExpr)
 	if !ok {
 		return fmt.Errorf("UPDATE/DELETE WHERE must be a comparison")
@@ -285,7 +277,7 @@ func addWhereToRecord(rec *Record, expr Expr) error {
 		return fmt.Errorf("WHERE right side must be a literal")
 	}
 	v := literalToValue(lit)
-	if v.Type == TYPE_INT64 {
+	if v.Type == table.TYPE_INT64 {
 		rec.AddInt64(colExpr.Name, v.I64)
 	} else {
 		rec.AddStr(colExpr.Name, v.Str)
@@ -295,8 +287,8 @@ func addWhereToRecord(rec *Record, expr Expr) error {
 
 // --- Statement executors ---
 
-func execSelect(db *DB, s *SelectStmt) (*Result, error) {
-	tdef, err := lookupTdef(db, s.Table)
+func execSelect(db *table.DB, s *SelectStmt) (*Result, error) {
+	tdef, err := db.TableDef(s.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -308,18 +300,17 @@ func execSelect(db *DB, s *SelectStmt) (*Result, error) {
 	}
 
 	// Collect matching rows.
-	var rows []Record
+	var rows []table.Record
 	switch {
 	case info.isNone:
 		// Full table scan: empty keys cover the entire table.
-		rows, err = runScan(db, s.Table, CMP_GE, CMP_LE, Record{}, Record{})
-	case info.isPKPoint:
-		// Point lookup via db.Get — cheaper than a scanner for a single key.
+		rows, err = runScan(db, s.Table, btree.CMP_GE, btree.CMP_LE, table.Record{}, table.Record{})
+	case info.isPKPoint && len(tdef.Indexes[0]) == 1:
 		rec := buildScanKey(pkCol, info.lit1)
 		var ok bool
 		ok, err = db.Get(s.Table, &rec)
 		if err == nil && ok {
-			rows = []Record{rec}
+			rows = []table.Record{rec}
 		}
 	default:
 		// Range scan (primary or secondary index, single or double bound).
@@ -344,11 +335,11 @@ func execSelect(db *DB, s *SelectStmt) (*Result, error) {
 	return &Result{Rows: rows}, nil
 }
 
-func execInsert(db *DB, s *InsertStmt) (*Result, error) {
+func execInsert(db *table.DB, s *InsertStmt) (*Result, error) {
 	cols := s.Columns
 	if len(cols) == 0 {
 		// No column list: map values to table columns in schema order.
-		tdef, err := lookupTdef(db, s.Table)
+		tdef, err := db.TableDef(s.Table)
 		if err != nil {
 			return nil, err
 		}
@@ -358,14 +349,14 @@ func execInsert(db *DB, s *InsertStmt) (*Result, error) {
 		return nil, fmt.Errorf("INSERT: %d columns but %d values", len(cols), len(s.Values))
 	}
 
-	var rec Record
+	var rec table.Record
 	for i, col := range cols {
 		lit, ok := s.Values[i].(*LiteralExpr)
 		if !ok {
 			return nil, fmt.Errorf("INSERT values must be literals")
 		}
 		v := literalToValue(lit)
-		if v.Type == TYPE_INT64 {
+		if v.Type == table.TYPE_INT64 {
 			rec.AddInt64(col, v.I64)
 		} else {
 			rec.AddStr(col, v.Str)
@@ -386,7 +377,7 @@ func execInsert(db *DB, s *InsertStmt) (*Result, error) {
 // setRecordCol overwrites the value for col in rec if the column already
 // exists, otherwise appends it. This lets SET assignments overlay a fetched
 // row without creating duplicate column entries.
-func setRecordCol(rec *Record, col string, val Value) {
+func setRecordCol(rec *table.Record, col string, val table.Value) {
 	for i, c := range rec.Cols {
 		if c == col {
 			rec.Vals[i] = val
@@ -397,13 +388,13 @@ func setRecordCol(rec *Record, col string, val Value) {
 	rec.Vals = append(rec.Vals, val)
 }
 
-func execUpdate(db *DB, s *UpdateStmt) (*Result, error) {
+func execUpdate(db *table.DB, s *UpdateStmt) (*Result, error) {
 	if s.Where == nil {
 		return nil, fmt.Errorf("UPDATE without WHERE is not supported")
 	}
 
 	// 1. Build a PK-only key record from the WHERE clause.
-	var key Record
+	var key table.Record
 	if err := addWhereToRecord(&key, s.Where); err != nil {
 		return nil, err
 	}
@@ -439,11 +430,11 @@ func execUpdate(db *DB, s *UpdateStmt) (*Result, error) {
 	return &Result{Affected: affected}, nil
 }
 
-func execDelete(db *DB, s *DeleteStmt) (*Result, error) {
+func execDelete(db *table.DB, s *DeleteStmt) (*Result, error) {
 	if s.Where == nil {
 		return nil, fmt.Errorf("DELETE without WHERE is not supported")
 	}
-	var rec Record
+	var rec table.Record
 	if err := addWhereToRecord(&rec, s.Where); err != nil {
 		return nil, err
 	}
@@ -458,11 +449,11 @@ func execDelete(db *DB, s *DeleteStmt) (*Result, error) {
 	return &Result{Affected: affected}, nil
 }
 
-func execCreate(db *DB, s *CreateStmt) (*Result, error) {
+func execCreate(db *table.DB, s *CreateStmt) (*Result, error) {
 	if len(s.Columns) == 0 {
 		return nil, fmt.Errorf("CREATE TABLE: must have at least one column")
 	}
-	tdef := &TableDef{Name: s.Table}
+	tdef := &table.TableDef{Name: s.Table}
 	for _, cd := range s.Columns {
 		t, err := parseColType(cd.Type)
 		if err != nil {
@@ -471,14 +462,34 @@ func execCreate(db *DB, s *CreateStmt) (*Result, error) {
 		tdef.Cols = append(tdef.Cols, cd.Name)
 		tdef.Types = append(tdef.Types, t)
 	}
-	// First column is always the primary key.
-	tdef.Indexes = [][]string{{s.Columns[0].Name}}
-	// Columns marked INDEXED (other than the PK) become secondary indexes.
-	for _, cd := range s.Columns[1:] {
-		if cd.Indexed {
+
+	// Determine primary key columns.
+	var pkCols []string
+	if len(s.PrimaryKey) > 0 {
+		// Validate: the engine requires PK columns to be the leading columns
+		// of the table in the exact order declared.
+		for i, pkCol := range s.PrimaryKey {
+			if i >= len(s.Columns) || s.Columns[i].Name != pkCol {
+				return nil, fmt.Errorf("CREATE TABLE: primary key column %q must be declared at position %d (PK columns must be the leading columns in order)", pkCol, i+1)
+			}
+		}
+		pkCols = s.PrimaryKey
+	} else {
+		pkCols = []string{s.Columns[0].Name}
+	}
+	tdef.Indexes = [][]string{pkCols}
+
+	// Columns marked INDEXED that are not part of the PK become secondary indexes.
+	pkSet := make(map[string]bool, len(pkCols))
+	for _, c := range pkCols {
+		pkSet[c] = true
+	}
+	for _, cd := range s.Columns {
+		if cd.Indexed && !pkSet[cd.Name] {
 			tdef.Indexes = append(tdef.Indexes, []string{cd.Name})
 		}
 	}
+
 	if err := db.TableNew(tdef); err != nil {
 		return nil, err
 	}
@@ -488,9 +499,9 @@ func execCreate(db *DB, s *CreateStmt) (*Result, error) {
 func parseColType(typ string) (uint32, error) {
 	switch strings.ToUpper(typ) {
 	case "INT64":
-		return TYPE_INT64, nil
+		return table.TYPE_INT64, nil
 	case "BYTES":
-		return TYPE_BYTES, nil
+		return table.TYPE_BYTES, nil
 	default:
 		return 0, fmt.Errorf("unknown column type %q (supported: INT64, BYTES)", typ)
 	}
