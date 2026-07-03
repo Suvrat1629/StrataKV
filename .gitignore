@@ -6,7 +6,7 @@ bin/
 *.so
 *.dylib
 # If you compile your CLI locally, ignore the executable name
-stratakv
+/stratakv
 
 # ---- StrataKV Data Files (Crucial!) ----
 # This ensures you don't accidentally push your actual database files to GitHub

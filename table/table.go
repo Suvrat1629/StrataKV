@@ -546,6 +546,32 @@ func (db *DB) Scan(tableName string, req *Scanner) error {
 	return dbScan(tx, tdef, req)
 }
 
+func (db *DB) ListTables() ([]string, error) {
+	tx := new(kv.KVTX)
+	db.kv.Begin(tx)
+	sc := &Scanner{
+		Cmp1: btree.CMP_GE,
+		Cmp2: btree.CMP_LE,
+		Key1: Record{},
+		Key2: Record{},
+	}
+	if err := dbScan(tx, TDEF_TABLE, sc); err != nil {
+		db.kv.Abort(tx)
+		return nil, err
+	}
+	defer sc.Close()
+	var names []string
+	for ; sc.Valid(); sc.Next() {
+		var rec Record
+		sc.Deref(&rec)
+		if v := rec.Get("name"); v != nil {
+			names = append(names, string(v.Str))
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
 // TableDef looks up a table definition by name.
 // Returns nil and an error if the table does not exist.
 func (db *DB) TableDef(name string) (*TableDef, error) {
