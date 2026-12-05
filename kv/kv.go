@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -366,10 +367,23 @@ func updateOrRevert(db *KV, meta []byte) error {
 
 // --- Public KV API ---
 
+// ErrLocked is returned by Open when another process already has the file open.
+var ErrLocked = errors.New("database is in use by another process")
+
 func (db *KV) Open() error {
 	fd, err := createFileSync(db.Path)
 	if err != nil {
 		return err
+	}
+	// One process per file: each process keeps its own copy of the meta page
+	// and free list, so a second writer would overwrite the first one's pages.
+	// The lock is released when fd is closed, including on a crash.
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = syscall.Close(fd)
+		if err == syscall.EWOULDBLOCK {
+			return fmt.Errorf("KV.Open: %w", ErrLocked)
+		}
+		return fmt.Errorf("KV.Open: flock: %w", err)
 	}
 	db.fd = fd
 

@@ -1,6 +1,8 @@
 package table
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
 	"stratakv/btree"
@@ -297,5 +299,53 @@ func TestTransactionAbort(t *testing.T) {
 	}
 	if n := scanByName("bob"); n != 0 {
 		t.Fatalf("secondary index 'bob' present after abort: got %d rows, want 0", n)
+	}
+}
+
+func TestOversizedEntriesRejected(t *testing.T) {
+	db := &DB{Path: t.TempDir() + "/t.db"}
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tdef := &TableDef{
+		Name:    "docs",
+		Cols:    []string{"id", "body", "tag"},
+		Types:   []uint32{TYPE_BYTES, TYPE_BYTES, TYPE_BYTES},
+		Indexes: [][]string{{"id"}, {"tag"}},
+	}
+	if err := db.TableNew(tdef); err != nil {
+		t.Fatal(err)
+	}
+	big := func(n int) []byte { return bytes.Repeat([]byte("x"), n) }
+	row := func(id, body, tag []byte) Record {
+		return *(&Record{}).AddStr("id", id).AddStr("body", body).AddStr("tag", tag)
+	}
+
+	cases := []struct {
+		name string
+		rec  Record
+		want error
+	}{
+		{"value too large", row([]byte("a"), big(5000), []byte("t")), ErrValueTooLarge},
+		{"primary key too large", row(big(1200), []byte("b"), []byte("t")), ErrKeyTooLarge},
+		{"index key too large", row([]byte("c"), []byte("b"), big(1200)), ErrKeyTooLarge},
+	}
+	for _, c := range cases {
+		if _, err := db.Insert("docs", c.rec); !errors.Is(err, c.want) {
+			t.Errorf("%s: got %v, want %v", c.name, err, c.want)
+		}
+	}
+
+	// the database is still usable, and nothing from the rejected rows was written
+	if _, err := db.Insert("docs", row([]byte("ok"), big(2000), []byte("t"))); err != nil {
+		t.Fatalf("valid insert after rejections: %v", err)
+	}
+	for _, id := range []string{"a", "c"} {
+		ok, err := db.Get("docs", (&Record{}).AddStr("id", []byte(id)))
+		if err != nil || ok {
+			t.Errorf("row %q: ok=%v err=%v, want absent", id, ok, err)
+		}
 	}
 }

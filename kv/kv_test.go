@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -413,4 +414,20 @@ func TestKVFuzzRefMap(t *testing.T) {
 
 	kvCheck(t, db, ref)
 	db.Close()
+}
+
+func TestKVOpenLocked(t *testing.T) {
+	path := t.TempDir() + "/lock.db"
+	db1 := kvOpen(t, path)
+
+	db2 := &KV{Path: path}
+	err := db2.Open()
+	if !errors.Is(err, ErrLocked) {
+		t.Fatalf("second Open: got %v, want ErrLocked", err)
+	}
+
+	// closing the first handle releases the lock
+	db1.Close()
+	db3 := kvOpen(t, path)
+	db3.Close()
 }

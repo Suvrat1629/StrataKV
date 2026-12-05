@@ -3,6 +3,7 @@ package table
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -271,6 +272,17 @@ func dbUpdate(tx *kv.KVTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
 	val := encodeValues(nil, values[npk:])
 
+	// Check every key this write will produce before touching the transaction,
+	// so an oversized row is rejected cleanly instead of panicking in the B+tree.
+	if err := checkEntrySize(key, val); err != nil {
+		return false, err
+	}
+	for i := 1; i < len(tdef.Indexes); i++ {
+		if err := checkEntrySize(indexKey(tdef, i, values), nil); err != nil {
+			return false, fmt.Errorf("index %v: %w", tdef.Indexes[i], err)
+		}
+	}
+
 	req := &btree.UpdateReq{Key: key, Val: val, Mode: mode}
 	tx.Update(req)
 
@@ -294,6 +306,22 @@ func dbUpdate(tx *kv.KVTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 	}
 
 	return req.Updated, nil
+}
+
+var (
+	ErrKeyTooLarge   = errors.New("key too large")
+	ErrValueTooLarge = errors.New("row too large")
+)
+
+// checkEntrySize enforces the B+tree's per-entry limits on an encoded key/value.
+func checkEntrySize(key, val []byte) error {
+	if len(key) > btree.BTREE_MAX_KEY_SIZE {
+		return fmt.Errorf("%w: %d bytes encoded, limit is %d", ErrKeyTooLarge, len(key), btree.BTREE_MAX_KEY_SIZE)
+	}
+	if len(val) > btree.BTREE_MAX_VALUE_SIZE {
+		return fmt.Errorf("%w: %d bytes encoded, limit is %d", ErrValueTooLarge, len(val), btree.BTREE_MAX_VALUE_SIZE)
+	}
+	return nil
 }
 
 func colMap(tdef *TableDef) map[string]int {
