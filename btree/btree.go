@@ -242,11 +242,11 @@ func nodeSplit2(left, right, old BNode) {
 	nkeys := old.nkeys()
 	assert(nkeys >= 2)
 
-	splitIdx := uint16(0)
-	for i := uint16(1); i < nkeys; i++ {
-		leftCount := i
-		payload := old.getOffset(leftCount)
-		size := uint16(HEADER) + 8*leftCount + 2*(leftCount+1) + payload
+	splitIdx := nkeys - 1
+	for i := nkeys - 1; i >= 1; i-- {
+		rightCount := nkeys - i
+		payload := old.getOffset(nkeys) - old.getOffset(i)
+		size := uint16(HEADER) + 10*rightCount + payload
 		if size > BTREE_PAGE_SIZE {
 			break
 		}

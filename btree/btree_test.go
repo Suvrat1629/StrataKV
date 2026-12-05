@@ -222,3 +222,128 @@ func TestGet(t *testing.T) {
 	}
 	c.verifyGet(t)
 }
+
+func TestSplitThreeWay(t *testing.T) {
+	c := newC()
+	c.add("b", string(bytes.Repeat([]byte("x"), 1500)))
+	c.add("d", string(bytes.Repeat([]byte("x"), 2500)))
+	c.add("c", string(bytes.Repeat([]byte("x"), 3000)))
+	c.verify(t)
+	c.verifyGet(t)
+	c.verifyData(t)
+}
+
+func TestNodeSplit3ProducesThree(t *testing.T) {
+	sizes := []int{1500, 3000, 2500}
+	old := BNode(make([]byte, 2*BTREE_PAGE_SIZE))
+	old.setHeader(BNODE_LEAF, uint16(len(sizes)))
+	for i, n := range sizes {
+		nodeAppendKV(old, uint16(i), 0, []byte{byte('a' + i)}, bytes.Repeat([]byte("x"), n))
+	}
+	if old.nbytes() <= BTREE_PAGE_SIZE || old.nbytes() > 2*BTREE_PAGE_SIZE {
+		t.Fatalf("setup size %d not between one and two pages", old.nbytes())
+	}
+	n, parts := nodeSplit3(old)
+	if n != 3 {
+		t.Fatalf("got %d nodes, want 3", n)
+	}
+	total := uint16(0)
+	for i := uint16(0); i < n; i++ {
+		if parts[i].nbytes() > BTREE_PAGE_SIZE {
+			t.Fatalf("part %d is %d bytes", i, parts[i].nbytes())
+		}
+		total += parts[i].nkeys()
+	}
+	if total != uint16(len(sizes)) {
+		t.Fatalf("keys lost: %d of %d", total, len(sizes))
+	}
+}
+
+func TestNodeSplit3TwoWay(t *testing.T) {
+	old := BNode(make([]byte, 2*BTREE_PAGE_SIZE))
+	old.setHeader(BNODE_LEAF, 5)
+	for i := 0; i < 5; i++ {
+		nodeAppendKV(old, uint16(i), 0, []byte{byte('a' + i)}, bytes.Repeat([]byte("x"), 900))
+	}
+	n, parts := nodeSplit3(old)
+	if n != 2 {
+		t.Fatalf("got %d nodes, want 2", n)
+	}
+	if parts[0].nkeys()+parts[1].nkeys() != 5 {
+		t.Fatalf("keys lost")
+	}
+	for i := 0; i < 2; i++ {
+		if parts[i].nbytes() > BTREE_PAGE_SIZE {
+			t.Fatalf("part %d is %d bytes", i, parts[i].nbytes())
+		}
+	}
+}
+
+func TestLargeEntriesAllOrders(t *testing.T) {
+	sizes := []int{1, 700, 1500, 2500, 3000}
+	var perm func(a []int, k int, fn func([]int))
+	perm = func(a []int, k int, fn func([]int)) {
+		if k == len(a) {
+			fn(a)
+			return
+		}
+		for i := k; i < len(a); i++ {
+			a[k], a[i] = a[i], a[k]
+			perm(a, k+1, fn)
+			a[k], a[i] = a[i], a[k]
+		}
+	}
+	perm(append([]int(nil), sizes...), 0, func(order []int) {
+		c := newC()
+		for i, n := range order {
+			c.add(fmt.Sprintf("k%d", i), string(bytes.Repeat([]byte("v"), n)))
+			c.verify(t)
+		}
+		c.verifyGet(t)
+		c.verifyData(t)
+	})
+}
+
+func TestRandomLargeValuesAgainstMap(t *testing.T) {
+	for seed := int64(0); seed < 20; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		c := newC()
+		for i := 0; i < 600; i++ {
+			key := fmt.Sprintf("k%03d", rng.Intn(150))
+			switch rng.Intn(4) {
+			case 0:
+				c.del(key)
+			default:
+				var n int
+				switch rng.Intn(3) {
+				case 0:
+					n = rng.Intn(50)
+				case 1:
+					n = rng.Intn(1500)
+				default:
+					n = 1500 + rng.Intn(BTREE_MAX_VALUE_SIZE-1500+1)
+				}
+				c.add(key, string(bytes.Repeat([]byte{byte('a' + rng.Intn(26))}, n)))
+			}
+			c.verify(t)
+		}
+		c.verifyGet(t)
+		c.verifyData(t)
+		for k := range c.ref {
+			c.del(k)
+		}
+		c.verify(t)
+		c.verifyData(t)
+	}
+}
+
+func TestMaxSizeEntries(t *testing.T) {
+	c := newC()
+	for i := 0; i < 60; i++ {
+		key := fmt.Sprintf("%0*d", BTREE_MAX_KEY_SIZE, rand.Intn(1000))
+		c.add(key, string(bytes.Repeat([]byte("z"), BTREE_MAX_VALUE_SIZE)))
+		c.verify(t)
+	}
+	c.verifyGet(t)
+	c.verifyData(t)
+}
