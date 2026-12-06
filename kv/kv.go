@@ -375,9 +375,7 @@ func (db *KV) Open() error {
 	if err != nil {
 		return err
 	}
-	// One process per file: each process keeps its own copy of the meta page
-	// and free list, so a second writer would overwrite the first one's pages.
-	// The lock is released when fd is closed, including on a crash.
+	// one process per file; the lock is released when fd closes, even on a crash
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(fd)
 		if err == syscall.EWOULDBLOCK {

@@ -272,8 +272,7 @@ func dbUpdate(tx *kv.KVTX, tdef *TableDef, rec Record, mode int) (bool, error) {
 	key := encodeKey(nil, tdef.Prefixes[0], values[:npk])
 	val := encodeValues(nil, values[npk:])
 
-	// Check every key this write will produce before touching the transaction,
-	// so an oversized row is rejected cleanly instead of panicking in the B+tree.
+	// reject oversized entries before they reach the B+tree
 	if err := checkEntrySize(key, val); err != nil {
 		return false, err
 	}
@@ -447,12 +446,11 @@ func dbScan(tx *kv.KVTX, tdef *TableDef, req *Scanner) error {
 	req.keyEnd = encodeKeyPartial(nil, tdef.Prefixes[req.index], vals2, req.Cmp2)
 	req.iter = tx.Seek(keyStart, req.Cmp1)
 
-	readKey1 := encodeKey(nil, tdef.Prefixes[req.index], vals1)
-	readKey2 := encodeKey(nil, tdef.Prefixes[req.index], vals2)
+	// record the exact scanned range; keyStart/keyEnd carry the +infinity marker
 	if req.Cmp1 > 0 {
-		tx.AddRead(readKey1, readKey2)
+		tx.AddRead(keyStart, req.keyEnd)
 	} else {
-		tx.AddRead(readKey2, readKey1)
+		tx.AddRead(req.keyEnd, keyStart)
 	}
 	return nil
 }
